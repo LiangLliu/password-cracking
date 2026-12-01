@@ -12,6 +12,28 @@ pub struct BatchCheckResult {
     pub attempts: u64,
 }
 
+/// A partial result without cancellation must never advance the checkpoint.
+pub(crate) fn validate_check_result(
+    result: BatchCheckResult,
+    candidates: usize,
+    stop: &AtomicBool,
+) -> Result<()> {
+    anyhow::ensure!(
+        result.attempts <= candidates as u64
+            && result
+                .matched
+                .is_none_or(|idx| idx < candidates && result.attempts > idx as u64),
+        "Verifier returned an invalid candidate index or attempt count"
+    );
+    anyhow::ensure!(
+        result.matched.is_some()
+            || result.attempts == candidates as u64
+            || stop.load(Ordering::Acquire),
+        "Verifier returned an incomplete batch without cancellation"
+    );
+    Ok(())
+}
+
 /// Reusable buffer for `prefix || last_byte` candidates that stays on the stack
 /// for passwords up to 128 bytes and spills to the heap only for longer prefixes.
 pub(crate) struct PrefixBuf {
@@ -66,29 +88,29 @@ pub trait PasswordVerifier: Send + Sync {
     }
 
     /// Full verification. Returns `true` only if the password is correct.
-    fn verify(&self, password: &[u8]) -> bool;
+    fn verify(&self, password: &[u8]) -> Result<bool>;
 
     /// Checks a batch of candidates, allowing format implementations to use
     /// multi-candidate interleaving or SIMD. Stops early when `stop` becomes
     /// `true`.
-    fn verify_batch(&self, batch: &CandidateBatch, stop: &AtomicBool) -> BatchCheckResult {
+    fn verify_batch(&self, batch: &CandidateBatch, stop: &AtomicBool) -> Result<BatchCheckResult> {
         let mut attempts = 0u64;
         for (idx, pw) in batch.iter().enumerate() {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
             attempts += 1;
-            if self.quick_check(pw) && self.verify(pw) {
-                return BatchCheckResult {
+            if self.quick_check(pw) && self.verify(pw)? {
+                return Ok(BatchCheckResult {
                     matched: Some(idx),
                     attempts,
-                };
+                });
             }
         }
-        BatchCheckResult {
+        Ok(BatchCheckResult {
             matched: None,
             attempts,
-        }
+        })
     }
 
     /// Checks all candidates formed by appending each byte of `last_bytes` to
@@ -98,7 +120,7 @@ pub trait PasswordVerifier: Send + Sync {
         prefix: &[u8],
         last_bytes: &[u8],
         stop: &AtomicBool,
-    ) -> BatchCheckResult {
+    ) -> Result<BatchCheckResult> {
         let mut pbuf = PrefixBuf::new(prefix);
         let mut attempts = 0u64;
         for (idx, &b) in last_bytes.iter().enumerate() {
@@ -107,17 +129,17 @@ pub trait PasswordVerifier: Send + Sync {
             }
             let cand = pbuf.with_last(b);
             attempts += 1;
-            if self.quick_check(cand) && self.verify(cand) {
-                return BatchCheckResult {
+            if self.quick_check(cand) && self.verify(cand)? {
+                return Ok(BatchCheckResult {
                     matched: Some(idx),
                     attempts,
-                };
+                });
             }
         }
-        BatchCheckResult {
+        Ok(BatchCheckResult {
             matched: None,
             attempts,
-        }
+        })
     }
 
     /// Human-readable format name, e.g. `"ZIP"`, `"PDF"`.
@@ -128,7 +150,8 @@ pub trait PasswordVerifier: Send + Sync {
 }
 
 /// Options that influence password verification.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VerifyOptions {
     /// Also try the PDF owner password. Off by default because it roughly
     /// triples verification cost for every candidate.

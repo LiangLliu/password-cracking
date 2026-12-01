@@ -1,6 +1,8 @@
+use super::dictionary::{DictionaryOptions, WordRead};
 use super::{CandidateBatch, PasswordSource};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use std::path::Path;
+use std::sync::{Arc, atomic::AtomicBool};
 
 /// A mutation rule applied to dictionary words (hashcat-style).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +22,62 @@ impl Rule {
     /// if the transformation produced a distinct candidate.
     pub fn apply_into(&self, password: &[u8], out: &mut Vec<u8>) -> bool {
         out.clear();
+        if !password.is_ascii()
+            && let Ok(text) = std::str::from_utf8(password)
+        {
+            let handled = match self {
+                Self::Capitalize => {
+                    let mut chars = text.chars();
+                    if let Some(first) = chars.next() {
+                        for c in first.to_uppercase() {
+                            append_char(out, c);
+                        }
+                        for c in chars.flat_map(char::to_lowercase) {
+                            append_char(out, c);
+                        }
+                    }
+                    true
+                }
+                Self::Upper => {
+                    for c in text.chars().flat_map(char::to_uppercase) {
+                        append_char(out, c);
+                    }
+                    true
+                }
+                Self::Lower => {
+                    for c in text.chars().flat_map(char::to_lowercase) {
+                        append_char(out, c);
+                    }
+                    true
+                }
+                Self::ToggleCase => {
+                    for c in text.chars() {
+                        if c.is_uppercase() {
+                            for c in c.to_lowercase() {
+                                append_char(out, c);
+                            }
+                        } else if c.is_lowercase() {
+                            for c in c.to_uppercase() {
+                                append_char(out, c);
+                            }
+                        } else {
+                            append_char(out, c);
+                        }
+                    }
+                    true
+                }
+                Self::Reverse => {
+                    for c in text.chars().rev() {
+                        append_char(out, c);
+                    }
+                    true
+                }
+                _ => false,
+            };
+            if handled {
+                return out.as_slice() != password;
+            }
+        }
         match self {
             Self::Capitalize => {
                 if password.is_empty() {
@@ -129,33 +187,57 @@ impl Rule {
     }
 }
 
-/// Hybrid password source: dictionary words + mutation rules.
-///
-/// Streams one word and one mutation at a time with O(1) memory and lossless
-/// checkpoint/restore cursors, even for large `--append-digits` ranges.
+fn append_char(out: &mut Vec<u8>, character: char) {
+    let mut bytes = [0u8; 4];
+    out.extend_from_slice(character.encode_utf8(&mut bytes).as_bytes());
+}
+
+/// Streams independent mutations or an explicitly selected rule chain.
 pub struct RuleSource {
     inner: super::dictionary::DictionarySource,
     rules: Vec<Rule>,
-    initialized: bool,
+    chain: bool,
+    chain_digits: Option<u32>,
+    chain_base: Vec<u8>,
     has_current: bool,
-    word_start_ckpt: String,
+    exhausted: bool,
+    word_start_ckpt: Option<String>,
     current_word: Vec<u8>,
-    /// 0 = emit original word; 1..=rules.len() = rules[rule_idx - 1].
     rule_idx: usize,
-    /// Sub-index within `Rule::AppendDigits`.
     digit: u32,
     scratch: Vec<u8>,
 }
 
 impl RuleSource {
     pub fn new(path: &Path, rules: Vec<Rule>) -> Result<Self> {
-        let inner = super::dictionary::DictionarySource::new(path)?;
+        Self::new_with_options(path, rules, false, false)
+    }
+
+    pub fn new_with_options(path: &Path, rules: Vec<Rule>, raw: bool, chain: bool) -> Result<Self> {
+        let mut chain_digits = None;
+        if chain {
+            for (index, rule) in rules.iter().enumerate() {
+                if let Rule::AppendDigits(max) = rule {
+                    anyhow::ensure!(
+                        chain_digits.is_none() && index + 1 == rules.len(),
+                        "AppendDigits must be the final rule in a chain"
+                    );
+                    chain_digits = Some(*max);
+                }
+            }
+        }
         Ok(Self {
-            inner,
+            inner: super::dictionary::DictionarySource::with_options(
+                path,
+                DictionaryOptions { raw, dedup: false },
+            )?,
             rules,
-            initialized: false,
+            chain,
+            chain_digits,
+            chain_base: Vec::with_capacity(64),
             has_current: false,
-            word_start_ckpt: String::new(),
+            exhausted: false,
+            word_start_ckpt: None,
             current_word: Vec::with_capacity(64),
             rule_idx: 0,
             digit: 0,
@@ -163,29 +245,80 @@ impl RuleSource {
         })
     }
 
-    fn load_next_word(&mut self) -> bool {
-        self.initialized = true;
-        self.word_start_ckpt = self.inner.checkpoint().unwrap_or_default();
-        self.has_current = self.inner.next_word_into(&mut self.current_word);
+    fn load_next_word(&mut self, wait: bool) -> Result<WordRead> {
+        self.word_start_ckpt = self.inner.checkpoint();
+        let read = self.inner.next_word_into(&mut self.current_word, wait)?;
+        self.has_current = matches!(read, WordRead::Word);
+        self.exhausted = matches!(read, WordRead::Exhausted);
         self.rule_idx = 0;
         self.digit = 0;
-        self.has_current
+        if self.has_current && self.chain {
+            self.chain_base.clear();
+            self.chain_base.extend_from_slice(&self.current_word);
+            for rule in &self.rules {
+                if !matches!(rule, Rule::AppendDigits(_))
+                    && rule.apply_into(&self.chain_base, &mut self.scratch)
+                {
+                    std::mem::swap(&mut self.chain_base, &mut self.scratch);
+                }
+            }
+        }
+        Ok(read)
     }
 
-    fn rules_multiplier(&self) -> u64 {
-        let mut multiplier = 1u64;
-        for rule in &self.rules {
-            multiplier = multiplier.saturating_add(match rule {
-                Rule::AppendDigits(max) => u64::from(*max) + 1,
-                _ => 1,
-            });
+    fn multiplier(&self) -> u64 {
+        if self.chain {
+            1 + u64::from(
+                self.rules
+                    .iter()
+                    .any(|r| !matches!(r, Rule::AppendDigits(_))),
+            ) + self.chain_digits.map_or(0, |n| u64::from(n) + 1)
+        } else {
+            self.rules.iter().fold(1u64, |count, rule| {
+                count.saturating_add(match rule {
+                    Rule::AppendDigits(n) => u64::from(*n) + 1,
+                    _ => 1,
+                })
+            })
         }
-        multiplier
+    }
+
+    fn current_remaining(&self) -> u64 {
+        if !self.has_current {
+            return 0;
+        }
+        if self.chain {
+            u64::from(self.rule_idx == 0)
+                + u64::from(self.rule_idx <= 1 && self.chain_base != self.current_word)
+                + if self.rule_idx <= 2 {
+                    self.chain_digits
+                        .map_or(0, |n| u64::from(n) - u64::from(self.digit) + 1)
+                } else {
+                    0
+                }
+        } else {
+            let mut count = u64::from(self.rule_idx == 0);
+            for (offset, rule) in self.rules[self.rule_idx.saturating_sub(1)..]
+                .iter()
+                .enumerate()
+            {
+                count = count.saturating_add(match rule {
+                    Rule::AppendDigits(max) => {
+                        u64::from(*max) + 1
+                            - if offset == 0 && self.rule_idx > 0 {
+                                u64::from(self.digit)
+                            } else {
+                                0
+                            }
+                    }
+                    _ => 1,
+                });
+            }
+            count
+        }
     }
 }
 
-/// Format `u32` ASCII digits into `buf` without heap allocation.
-#[inline]
 fn format_u32_ascii(mut n: u32, buf: &mut [u8; 10]) -> &[u8] {
     let mut pos = buf.len();
     loop {
@@ -200,152 +333,174 @@ fn format_u32_ascii(mut n: u32, buf: &mut [u8; 10]) -> &[u8] {
 }
 
 impl PasswordSource for RuleSource {
-    fn fill_batch(&mut self, batch: &mut CandidateBatch, max: usize) -> bool {
+    fn fill_batch(&mut self, batch: &mut CandidateBatch, max: usize) -> Result<bool> {
         batch.clear();
-        if max == 0 {
-            return false;
+        if max == 0 || self.exhausted {
+            return Ok(false);
         }
-        if !self.initialized && !self.load_next_word() {
-            return false;
-        }
-
-        let mut num_buf = [0u8; 10];
-        while batch.len() < max && self.has_current {
-            if self.rule_idx == 0 {
-                if !batch.push(&self.current_word) {
-                    break;
+        let mut number = [0u8; 10];
+        while batch.len() < max {
+            if !self.has_current {
+                match self.load_next_word(batch.is_empty())? {
+                    WordRead::Word => {}
+                    WordRead::Pending => return Ok(true),
+                    WordRead::Exhausted | WordRead::Cancelled => return Ok(false),
                 }
-                self.rule_idx = 1;
-                self.digit = 0;
+            }
+            let pushed = if self.rule_idx == 0 {
+                let pushed = batch.push(&self.current_word);
+                if pushed {
+                    self.rule_idx = 1;
+                    self.digit = 0;
+                }
+                pushed
+            } else if self.chain {
+                match self.rule_idx {
+                    1 => {
+                        let pushed =
+                            self.chain_base == self.current_word || batch.push(&self.chain_base);
+                        if pushed {
+                            self.rule_idx = 2;
+                        }
+                        pushed
+                    }
+                    2 => {
+                        if let Some(maximum) = self.chain_digits {
+                            let pushed = batch.push_concat(
+                                &self.chain_base,
+                                format_u32_ascii(self.digit, &mut number),
+                            );
+                            if pushed {
+                                if self.digit == maximum {
+                                    self.rule_idx = 3;
+                                    self.digit = 0;
+                                } else {
+                                    self.digit += 1;
+                                }
+                            }
+                            pushed
+                        } else {
+                            self.rule_idx = 3;
+                            true
+                        }
+                    }
+                    _ => true,
+                }
             } else if self.rule_idx <= self.rules.len() {
                 match self.rules[self.rule_idx - 1] {
-                    Rule::AppendDigits(max_d) => {
-                        let d_bytes = format_u32_ascii(self.digit, &mut num_buf);
-                        if !batch.push_concat(&self.current_word, d_bytes) {
-                            break;
+                    Rule::AppendDigits(maximum) => {
+                        let pushed = batch.push_concat(
+                            &self.current_word,
+                            format_u32_ascii(self.digit, &mut number),
+                        );
+                        if pushed {
+                            if self.digit == maximum {
+                                self.rule_idx += 1;
+                                self.digit = 0;
+                            } else {
+                                self.digit += 1;
+                            }
                         }
-                        if self.digit == max_d {
-                            self.rule_idx += 1;
-                            self.digit = 0;
-                        } else {
-                            self.digit += 1;
-                        }
+                        pushed
                     }
-                    other => {
-                        if other.apply_into(&self.current_word, &mut self.scratch)
-                            && !batch.push(&self.scratch)
-                        {
-                            break;
+                    rule => {
+                        let pushed = !rule.apply_into(&self.current_word, &mut self.scratch)
+                            || batch.push(&self.scratch);
+                        if pushed {
+                            self.rule_idx += 1;
                         }
-                        self.rule_idx += 1;
+                        pushed
                     }
                 }
+            } else {
+                true
+            };
+            if !pushed {
+                anyhow::ensure!(!batch.is_empty(), "Hybrid password exceeds the 4 GiB byte limit");
+                return Ok(true);
             }
-
-            if self.rule_idx > self.rules.len() {
-                self.load_next_word();
+            let done = if self.chain {
+                self.rule_idx >= 3
+            } else {
+                self.rule_idx > self.rules.len()
+            };
+            if done {
+                self.has_current = false;
             }
         }
-
-        !batch.is_empty()
+        Ok(true)
     }
 
     fn estimated_total(&self) -> Option<u64> {
-        let base = self.inner.estimated_total()?;
-        Some(base.saturating_mul(self.rules_multiplier()))
+        self.inner.estimated_total()?.checked_mul(self.multiplier())
     }
-
     fn remaining_estimate(&self) -> Option<u64> {
-        let base = self.inner.remaining_estimate()?;
-        let mut rem = base.saturating_mul(self.rules_multiplier());
-        if self.initialized && self.has_current && self.rule_idx <= self.rules.len() {
-            // Add remaining variants from current word (whose dictionary cursor already moved past).
-            let mut cur_rem = u64::from(self.rule_idx == 0);
-            let start_idx = self.rule_idx.saturating_sub(1);
-            for (offset, rule) in self.rules[start_idx..].iter().enumerate() {
-                cur_rem = cur_rem.saturating_add(match rule {
-                    Rule::AppendDigits(max) if offset == 0 && self.rule_idx > 0 => {
-                        u64::from(*max).saturating_sub(u64::from(self.digit)) + 1
-                    }
-                    Rule::AppendDigits(max) => u64::from(*max) + 1,
-                    _ => 1,
-                });
-            }
-            rem = rem.saturating_add(cur_rem);
-        }
-        Some(rem)
+        self.inner
+            .remaining_estimate()?
+            .checked_mul(self.multiplier())?
+            .checked_add(self.current_remaining())
     }
-
     fn checkpoint(&self) -> Option<String> {
-        let inner_ckpt =
-            if self.initialized && self.has_current && self.rule_idx <= self.rules.len() {
-                &self.word_start_ckpt
-            } else {
-                return self.inner.checkpoint().map(|c| format!("{c}|0|0"));
-            };
-        Some(format!("{inner_ckpt}|{}|{}", self.rule_idx, self.digit))
+        self.inner.checkpoint()?;
+        if self.has_current {
+            self.word_start_ckpt
+                .as_ref()
+                .map(|c| format!("{c}|{}|{}", self.rule_idx, self.digit))
+        } else {
+            self.inner.checkpoint().map(|c| format!("{c}|0|0"))
+        }
     }
-
     fn restore(&mut self, checkpoint: &str) -> Result<()> {
-        let mut parts = checkpoint.splitn(3, '|');
-        let inner_ckpt = parts.next().context("Invalid hybrid checkpoint")?;
-        let rule_idx: usize = parts
-            .next()
-            .context("Missing rule index in hybrid checkpoint")?
-            .parse()?;
-        let digit: u32 = parts
-            .next()
-            .context("Missing digit index in hybrid checkpoint")?
-            .parse()?;
-
-        if rule_idx > self.rules.len() {
-            bail!("Hybrid checkpoint rule index {rule_idx} out of range ({})", self.rules.len());
-        }
-        if rule_idx > 0 {
-            if let Rule::AppendDigits(max_d) = self.rules[rule_idx - 1] {
-                if digit > max_d {
-                    bail!("Hybrid checkpoint digit {digit} exceeds --append-digits {max_d}");
-                }
-            } else if digit != 0 {
-                bail!("Hybrid checkpoint has non-zero digit for non-digit rule");
+        let parts: Vec<_> = checkpoint.split('|').collect();
+        anyhow::ensure!(parts.len() == 3, "Invalid hybrid checkpoint");
+        let stage: usize = parts[1].parse()?;
+        let digit: u32 = parts[2].parse()?;
+        if self.chain {
+            anyhow::ensure!(stage <= 2, "Hybrid chain checkpoint stage out of range");
+            if stage == 2 {
+                let maximum = self
+                    .chain_digits
+                    .context("Hybrid chain checkpoint has no digit rule")?;
+                anyhow::ensure!(digit <= maximum, "Hybrid checkpoint digit out of range");
+            } else {
+                anyhow::ensure!(digit == 0, "Unexpected hybrid checkpoint digit");
             }
-        } else if digit != 0 {
-            bail!("Hybrid checkpoint has non-zero digit at rule 0");
+        } else {
+            anyhow::ensure!(stage <= self.rules.len(), "Hybrid checkpoint rule index out of range");
+            if stage > 0
+                && let Rule::AppendDigits(maximum) = self.rules[stage - 1]
+            {
+                anyhow::ensure!(digit <= maximum, "Hybrid checkpoint digit out of range");
+            } else {
+                anyhow::ensure!(digit == 0, "Unexpected hybrid checkpoint digit");
+            }
         }
-
-        self.inner.restore(inner_ckpt)?;
-        self.load_next_word();
-        if !self.has_current && (rule_idx > 0 || digit > 0) {
-            bail!("Hybrid checkpoint points past end of dictionary");
-        }
-        self.rule_idx = rule_idx;
+        self.inner.restore(parts[0])?;
+        self.load_next_word(true)?;
+        anyhow::ensure!(
+            self.has_current || (stage == 0 && digit == 0),
+            "Hybrid checkpoint points past end of dictionary"
+        );
+        self.rule_idx = stage;
         self.digit = digit;
         Ok(())
     }
-
     fn config_signature(&self) -> String {
-        use std::fmt::Write;
-        let mut sig = format!("hybrid:{};rules:", self.inner.config_signature());
-        for r in &self.rules {
-            match r {
-                Rule::Capitalize => sig.push('C'),
-                Rule::Upper => sig.push('U'),
-                Rule::Lower => sig.push('L'),
-                Rule::L33t => sig.push('3'),
-                Rule::ToggleCase => sig.push('T'),
-                Rule::Reverse => sig.push('R'),
-                Rule::Duplicate => sig.push('D'),
-                Rule::AppendDigits(n) => {
-                    let _ = write!(sig, "A{n}");
-                }
-            }
-            sig.push(',');
-        }
-        sig
+        format!(
+            "hybrid:v2:{};chain={};rules={:?}",
+            self.inner.config_signature(),
+            self.chain,
+            self.rules
+        )
     }
-
     fn name(&self) -> &str {
         "hybrid"
+    }
+    fn input_paths(&self) -> Vec<std::path::PathBuf> {
+        self.inner.input_paths()
+    }
+    fn set_cancellation(&mut self, stop: Arc<AtomicBool>) {
+        self.inner.set_cancellation(stop);
     }
 }
 
@@ -393,8 +548,12 @@ mod tests {
         let mut full_src = RuleSource::new(f.path(), rules.clone()).unwrap();
         let mut expected = Vec::new();
         let mut batch = CandidateBatch::new();
-        while full_src.fill_batch(&mut batch, 100) {
+        loop {
+            let more = full_src.fill_batch(&mut batch, 100).unwrap();
             expected.extend(batch.iter().map(|b| b.to_vec()));
+            if !more {
+                break;
+            }
         }
 
         // Pull in tiny batches of 3 (splits mid-word inside AppendDigits) and
@@ -408,11 +567,12 @@ mod tests {
             assert_eq!(resumed.checkpoint().unwrap(), ck);
 
             let mut b = CandidateBatch::new();
-            if !resumed.fill_batch(&mut b, 3) {
-                break;
-            }
+            let more = resumed.fill_batch(&mut b, 3).unwrap();
             replayed.extend(b.iter().map(|x| x.to_vec()));
             step_src = resumed;
+            if !more {
+                break;
+            }
         }
         assert_eq!(replayed, expected);
     }

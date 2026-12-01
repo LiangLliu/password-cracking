@@ -2,7 +2,12 @@ use crate::generators::{GeneratorMode, rules::Rule};
 use crate::utils::{self, charsets};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use std::io::Write;
 use std::path::PathBuf;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 
 #[derive(Parser)]
 #[command(
@@ -15,7 +20,7 @@ use std::path::PathBuf;
 )]
 pub struct Cli {
     /// Target file to crack (not needed for completions/man)
-    #[arg(short, long)]
+    #[arg(short, long, global = true)]
     pub file: Option<PathBuf>,
 
     /// Number of threads (default: all logical cores)
@@ -42,6 +47,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub pdf_owner: bool,
 
+    /// Print the recovered password as hexadecimal (combine with --quiet for scripts)
+    #[arg(long, global = true)]
+    pub password_hex: bool,
+
     /// Attack mode
     #[command(subcommand)]
     pub mode: AttackMode,
@@ -57,6 +66,9 @@ pub enum AttackMode {
         /// Remove duplicate candidates (uses memory proportional to uniques)
         #[arg(long)]
         dedup: bool,
+        /// Preserve spaces, # prefixes and empty passwords; remove only line endings
+        #[arg(long)]
+        raw: bool,
     },
     /// Brute-force attack over a character set
     BruteForce {
@@ -81,6 +93,12 @@ pub enum AttackMode {
         /// Path to wordlist file, directory, or `-` for stdin
         #[arg(short, long)]
         wordlist: PathBuf,
+        /// Preserve the original dictionary bytes except line endings
+        #[arg(long)]
+        raw: bool,
+        /// Apply selected rules in order, then append digits to the transformed word
+        #[arg(long)]
+        chain_rules: bool,
         /// Capitalize first letter
         #[arg(long)]
         capitalize: bool,
@@ -122,11 +140,18 @@ impl Cli {
             AttackMode::Completions { .. } | AttackMode::Man => {
                 anyhow::bail!("Completions/Man do not build a generator")
             }
-            AttackMode::Dictionary { wordlist, dedup } => {
+            AttackMode::Dictionary {
+                wordlist,
+                dedup,
+                raw,
+            } => {
                 utils::validate_wordlist(wordlist)?;
-                Ok(GeneratorMode::Dictionary {
+                Ok(GeneratorMode::DictionaryWithOptions {
                     path: wordlist.clone(),
-                    dedup: *dedup,
+                    options: crate::generators::dictionary::DictionaryOptions {
+                        dedup: *dedup,
+                        raw: *raw,
+                    },
                 })
             }
             AttackMode::BruteForce {
@@ -144,6 +169,8 @@ impl Cli {
             AttackMode::Mask { mask } => Ok(GeneratorMode::Mask { mask: mask.clone() }),
             AttackMode::Hybrid {
                 wordlist,
+                raw,
+                chain_rules,
                 capitalize,
                 upper,
                 lower,
@@ -182,9 +209,11 @@ impl Cli {
                 if rules.is_empty() {
                     rules.push(Rule::Capitalize);
                 }
-                Ok(GeneratorMode::Hybrid {
+                Ok(GeneratorMode::HybridWithOptions {
                     dictionary_path: wordlist.clone(),
                     rules,
+                    raw: *raw,
+                    chain_rules: *chain_rules,
                 })
             }
         }
@@ -205,10 +234,25 @@ fn resolve_charset(name: &str) -> String {
 
 /// Runs the CLI.
 ///
-/// Returns `Ok(true)` when a password was found, `Ok(false)` when the search
-/// was exhausted without a match. Errors are returned for invalid input or
-/// runtime failures.
-pub fn run() -> Result<bool> {
+/// Returns success, exhaustion or signal interruption. Invalid input, I/O
+/// failures and worker failures are returned as runtime errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliOutcome {
+    Success,
+    NotFound,
+    Interrupted(u8),
+}
+
+struct SignalGuards(Vec<signal_hook::SigId>);
+impl Drop for SignalGuards {
+    fn drop(&mut self) {
+        for id in self.0.drain(..) {
+            signal_hook::low_level::unregister(id);
+        }
+    }
+}
+
+pub fn run() -> Result<CliOutcome> {
     let cli = Cli::parse();
 
     // Unix integration commands do not need a target file.
@@ -216,12 +260,12 @@ pub fn run() -> Result<bool> {
         AttackMode::Completions { shell } => {
             let mut cmd = <Cli as clap::CommandFactory>::command();
             clap_complete::generate(*shell, &mut cmd, "password-cracking", &mut std::io::stdout());
-            return Ok(true);
+            return Ok(CliOutcome::Success);
         }
         AttackMode::Man => {
             let cmd = <Cli as clap::CommandFactory>::command();
             clap_mangen::Man::new(cmd).render(&mut std::io::stdout())?;
-            return Ok(true);
+            return Ok(CliOutcome::Success);
         }
         _ => {}
     }
@@ -246,11 +290,15 @@ pub fn run() -> Result<bool> {
 
     let mode = cli.build_generator_mode()?;
     let mut source = crate::generators::create_source(mode)?;
+    let options = crate::formats::VerifyOptions {
+        try_pdf_owner: cli.pdf_owner,
+    };
 
     // Resume from a checkpoint before starting the engine.
     if let Some(ckpt) = &cli.checkpoint {
+        crate::checkpoint::validate_checkpoint_path(ckpt, file, &*source)?;
         if cli.resume && ckpt.exists() {
-            crate::engine::restore_checkpoint(ckpt, file, &mut *source)?;
+            crate::checkpoint::restore_checkpoint(ckpt, file, &mut *source, options)?;
             if !cli.quiet {
                 println!("Resumed from {}", ckpt.display());
             }
@@ -265,9 +313,6 @@ pub fn run() -> Result<bool> {
         println!("Target: {}", file.display());
     }
 
-    let options = crate::formats::VerifyOptions {
-        try_pdf_owner: cli.pdf_owner,
-    };
     let engine =
         crate::engine::CrackerEngine::new_with_options(file, source, cli.threads, options)?;
     let engine = match &cli.checkpoint {
@@ -277,12 +322,20 @@ pub fn run() -> Result<bool> {
         ),
         None => engine,
     };
-    let result = engine.crack(cli.quiet)?;
-
-    // The search is finished (found or exhausted); a checkpoint is stale.
-    if let Some(path) = &cli.checkpoint {
-        let _ = std::fs::remove_file(path);
+    let stop = Arc::new(AtomicBool::new(false));
+    let signal = Arc::new(AtomicUsize::new(0));
+    let mut guards = SignalGuards(Vec::new());
+    for number in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+        guards.0.push(signal_hook::flag::register_usize(
+            number,
+            Arc::clone(&signal),
+            number as usize,
+        )?);
+        guards
+            .0
+            .push(signal_hook::flag::register(number, Arc::clone(&stop))?);
     }
+    let result = engine.crack_with_cancel(cli.quiet, stop)?;
 
     if !cli.quiet {
         println!("\nResult");
@@ -292,14 +345,34 @@ pub fn run() -> Result<bool> {
         println!("Speed:    {:.0} passwords/sec", result.speed);
     }
 
+    if result.interrupted {
+        eprintln!("interrupted");
+        let code = if signal.load(Ordering::Acquire) == signal_hook::consts::SIGTERM as usize {
+            143
+        } else {
+            130
+        };
+        return Ok(CliOutcome::Interrupted(code));
+    }
     match result.password {
         Some(pw) => {
             if cli.quiet {
-                println!("{pw}");
+                let mut out = std::io::stdout().lock();
+                if cli.password_hex {
+                    writeln!(out, "{}", utils::hex_bytes(&pw))?;
+                } else {
+                    out.write_all(&pw)?;
+                    out.write_all(b"\n")?;
+                }
             } else {
-                println!("\nPassword found: {pw}");
+                let displayed = if cli.password_hex {
+                    utils::hex_bytes(&pw)
+                } else {
+                    utils::display_password(&pw)
+                };
+                println!("\nPassword found: {displayed}");
             }
-            Ok(true)
+            Ok(CliOutcome::Success)
         }
         None => {
             if !cli.quiet {
@@ -307,7 +380,7 @@ pub fn run() -> Result<bool> {
             } else {
                 eprintln!("not found");
             }
-            Ok(false)
+            Ok(CliOutcome::NotFound)
         }
     }
 }

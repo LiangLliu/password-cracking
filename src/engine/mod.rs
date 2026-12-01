@@ -1,26 +1,36 @@
+use crate::checkpoint::{CheckpointStore, SessionIdentity};
 use crate::formats::{PasswordVerifier, VerifyOptions};
 use crate::generators::{CandidateBatch, PasswordSource, WorkShard};
-use anyhow::{Context, Result, bail};
-use crossbeam_channel::{Receiver, Sender, bounded};
+use anyhow::{Context, Result, ensure};
+use crossbeam_channel::{SendTimeoutError, bounded};
 use indicatif::{ProgressBar, ProgressStyle};
-use std::collections::{BTreeMap, HashSet};
+use std::any::Any;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc, Condvar, Mutex, Once,
+    Arc, Condvar, Mutex,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
 
-/// Outcome of a cracking session.
 #[derive(Debug)]
 pub struct CrackResult {
-    pub password: Option<String>,
+    /// Exact password bytes, including non-UTF-8 passwords.
+    pub password: Option<Vec<u8>>,
     pub attempts: u64,
     pub duration: Duration,
     pub speed: f64,
+    pub interrupted: bool,
 }
 
-/// Cache-line padded wrapper to prevent false sharing across worker cores.
+impl CrackResult {
+    pub fn password_utf8(&self) -> Option<&str> {
+        self.password
+            .as_deref()
+            .and_then(|p| std::str::from_utf8(p).ok())
+    }
+}
+
 #[repr(align(128))]
 struct CachePadded<T>(T);
 
@@ -28,7 +38,6 @@ enum WorkPayload {
     Shard(Box<WorkShard>),
     Batch(CandidateBatch),
 }
-
 struct WorkItem {
     seq: u64,
     adaptive_used: usize,
@@ -36,20 +45,15 @@ struct WorkItem {
     payload: WorkPayload,
 }
 
-/// The core cracking engine.
-///
-/// Drives a [`PasswordSource`] through a [`PasswordVerifier`] using a pool of
-/// worker threads fed by a bounded FIFO channel.
 pub struct CrackerEngine {
     verifier: Arc<dyn PasswordVerifier>,
     source: Box<dyn PasswordSource>,
     thread_count: usize,
     checkpoint: Option<CheckpointConfig>,
     target: PathBuf,
+    options: VerifyOptions,
 }
 
-/// Periodic progress persistence, enabling `--resume`.
-#[derive(Clone)]
 struct CheckpointConfig {
     path: PathBuf,
     interval: Duration,
@@ -57,331 +61,329 @@ struct CheckpointConfig {
 
 impl CrackerEngine {
     pub fn new(
-        file_path: &Path,
+        file: &Path,
         source: Box<dyn PasswordSource>,
-        thread_count: Option<usize>,
+        threads: Option<usize>,
     ) -> Result<Self> {
-        Self::new_with_options(file_path, source, thread_count, VerifyOptions::default())
+        Self::new_with_options(file, source, threads, VerifyOptions::default())
     }
-
     pub fn new_with_options(
-        file_path: &Path,
+        file: &Path,
         source: Box<dyn PasswordSource>,
-        thread_count: Option<usize>,
+        threads: Option<usize>,
         options: VerifyOptions,
     ) -> Result<Self> {
-        let verifier = crate::formats::create_verifier_with_options(file_path, options)?;
-        let thread_count = thread_count
-            .unwrap_or_else(|| {
-                std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(1)
-            })
-            .max(1);
-
+        let verifier = crate::formats::create_verifier_with_options(file, options)?;
+        Self::new_with_verifier(file, source, verifier, threads, options)
+    }
+    /// Allows callers and tests to use an existing verifier with the same engine.
+    pub fn new_with_verifier(
+        file: &Path,
+        source: Box<dyn PasswordSource>,
+        verifier: Box<dyn PasswordVerifier>,
+        threads: Option<usize>,
+        options: VerifyOptions,
+    ) -> Result<Self> {
+        let thread_count =
+            threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
+        ensure!((1..=4096).contains(&thread_count), "Thread count must be between 1 and 4096");
         Ok(Self {
             verifier: Arc::from(verifier),
             source,
             thread_count,
             checkpoint: None,
-            target: file_path.to_path_buf(),
+            target: file.to_path_buf(),
+            options,
         })
     }
-
-    /// Persist the generator position to `path` every `interval`.
     pub fn with_checkpoint(mut self, path: PathBuf, interval: Duration) -> Self {
-        self.checkpoint = Some(CheckpointConfig { path, interval });
+        self.checkpoint = Some(CheckpointConfig {
+            path,
+            interval: interval.max(Duration::from_millis(1)),
+        });
         self
     }
+    pub fn crack(self, quiet: bool) -> Result<CrackResult> {
+        self.crack_with_cancel(quiet, Arc::new(AtomicBool::new(false)))
+    }
+    /// A caller may set stop from another thread. Built-in blocking sources also
+    /// observe it, so cancellation does not wait for stdin to close.
+    pub fn crack_with_cancel(self, quiet: bool, stop: Arc<AtomicBool>) -> Result<CrackResult> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.crack_inner(quiet, stop)))
+            .unwrap_or_else(|panic| {
+                Err(anyhow::anyhow!("Cracking session panicked: {}", panic_message(panic)))
+            })
+    }
 
-    pub fn crack(mut self, quiet: bool) -> Result<CrackResult> {
-        let start = Instant::now();
+    fn crack_inner(mut self, quiet: bool, stop: Arc<AtomicBool>) -> Result<CrackResult> {
+        let started = Instant::now();
+        self.source.set_cancellation(Arc::clone(&stop));
         let total = self.source.estimated_total();
         let remaining = self.source.remaining_estimate();
-        let format = self.verifier.format_name();
-        let encryption = self.verifier.encryption_info();
-        let source_name_owned = self.source.name().to_string();
-        let config_sig = self.source.config_signature();
-
         if !quiet {
-            println!("\nFormat:  {format} ({encryption})");
-            println!("Attack:  {source_name_owned}");
+            println!(
+                "\nFormat:  {} ({})",
+                self.verifier.format_name(),
+                self.verifier.encryption_info()
+            );
+            println!("Attack:  {}", self.source.name());
             println!("Threads: {}", self.thread_count);
-            if let Some(t) = total {
-                println!("Keyspace: {}", crate::utils::format_number(t));
+            if let Some(n) = total {
+                println!("Keyspace: {}", crate::utils::format_number(n));
             }
         }
-
+        let initial_position = self.source.checkpoint();
+        let checkpoint = if let Some(config) = &self.checkpoint {
+            crate::checkpoint::validate_checkpoint_path(&config.path, &self.target, &*self.source)?;
+            let state = initial_position
+                .as_ref()
+                .context("This source does not support checkpoints (stdin is not seekable)")?;
+            let identity = SessionIdentity::new(&self.target, &*self.source, self.options)?;
+            let store = Arc::new(CheckpointStore::new(config.path.clone(), identity)?);
+            store.persist(state)?;
+            Some(store)
+        } else {
+            None
+        };
+        let queue_capacity = self.thread_count + 2;
+        let tracker = checkpoint.as_ref().map(|_| {
+            Arc::new(Frontier::new(
+                initial_position.unwrap(),
+                queue_capacity + self.thread_count + 1,
+            ))
+        });
         let pb = if quiet {
             ProgressBar::hidden()
         } else {
             build_progress_bar(remaining)
         };
         pb.enable_steady_tick(Duration::from_millis(100));
-
-        let found = Arc::new(CachePadded(AtomicBool::new(false)));
-        let found_password: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let attempts = Arc::new(CachePadded(AtomicU64::new(0)));
-        let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
-
-        let queue_cap = (self.thread_count + 2).max(2);
-        let (tx, rx): (Sender<WorkItem>, Receiver<WorkItem>) = bounded(queue_cap);
-        let (recycle_tx, recycle_rx): (Sender<CandidateBatch>, Receiver<CandidateBatch>) =
-            bounded(queue_cap + 2);
-
-        // Tracks which dispatched work items have been fully verified. The
-        // checkpoint is the start position of the earliest incomplete item, so
-        // resuming never skips unverified candidates.
-        let tracker = if self.checkpoint.is_some() && self.source.checkpoint().is_some() {
-            Some(Arc::new(Mutex::new(BatchTracker::default())))
-        } else {
-            None
-        };
-
-        // Adaptive batch/shard size: start small so slow verifiers (Office)
-        // produce checkpoints and progress updates quickly, then grow up to
-        // 65,536 for fast ones.
-        let batch_size = Arc::new(CachePadded(AtomicUsize::new(32)));
-        let thread_count = self.thread_count;
-
-        // Generator thread
-        let src_found = Arc::clone(&found);
-        let gen_tracker = tracker.clone();
-        let gen_batch_size = Arc::clone(&batch_size);
-        let src_handle = std::thread::spawn(move || {
-            let mut seq = 0u64;
-            while !src_found.0.load(Ordering::Relaxed) {
-                let start_ckpt = self.source.checkpoint().unwrap_or_default();
-                let adaptive_used = gen_batch_size.0.load(Ordering::Relaxed);
-                let (max, guided_capped) = match self.source.remaining_estimate() {
-                    Some(rem) if rem > 0 => {
-                        let div = (thread_count * 4).max(1) as u64;
-                        let guided = usize::try_from((rem / div).max(1)).unwrap_or(usize::MAX);
-                        if guided < adaptive_used {
-                            (guided, true)
-                        } else {
-                            (adaptive_used, false)
+        let password = Arc::new(Mutex::new(None::<Vec<u8>>));
+        let adaptive = Arc::new(CachePadded(AtomicUsize::new(32)));
+        let (tx, rx) = bounded::<WorkItem>(queue_capacity);
+        let (recycle_tx, recycle_rx) = bounded::<CandidateBatch>(queue_capacity + 2);
+        let mut threads = ThreadGroup::new(Arc::clone(&stop));
+        let workers = self.thread_count;
+        let operation = (|| -> Result<bool> {
+            for worker in 0..workers {
+                let rx = rx.clone();
+                let recycle = recycle_tx.clone();
+                let verifier = Arc::clone(&self.verifier);
+                let stop = Arc::clone(&stop);
+                let attempts = Arc::clone(&attempts);
+                let password = Arc::clone(&password);
+                let tracker = tracker.clone();
+                let adaptive = Arc::clone(&adaptive);
+                threads.spawn(format!("cracker-{worker}"), true, move || {
+                    let mut local = CandidateBatch::with_capacity(4096, 64 * 1024);
+                    while !stop.load(Ordering::Acquire) {
+                        let item = match rx.recv_timeout(Duration::from_millis(50)) {
+                            Ok(item) => item,
+                            Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                        };
+                        if stop.load(Ordering::Acquire) {
+                            break;
                         }
-                    }
-                    _ => (adaptive_used, false),
-                };
-
-                let (payload, more) = if let Some(shard) = self.source.take_shard(max) {
-                    (WorkPayload::Shard(Box::new(shard)), true)
-                } else {
-                    let mut batch = recycle_rx
-                        .try_recv()
-                        .unwrap_or_else(|_| CandidateBatch::with_capacity(max.min(4096), max * 12));
-                    batch.clear();
-                    let more = self.source.fill_batch(&mut batch, max);
-                    if batch.is_empty() {
-                        if let Some(t) = &gen_tracker {
-                            let mut t = t.lock().unwrap();
-                            t.exhausted = true;
-                            t.next_start = self.source.checkpoint().unwrap_or_default();
-                        }
-                        break;
-                    }
-                    (WorkPayload::Batch(batch), more)
-                };
-
-                if let Some(t) = &gen_tracker {
-                    let mut t = t.lock().unwrap();
-                    t.in_flight.insert(seq, start_ckpt);
-                    t.next_start = self.source.checkpoint().unwrap_or_default();
-                    if !more {
-                        t.exhausted = true;
-                    }
-                }
-
-                if tx
-                    .send(WorkItem {
-                        seq,
-                        adaptive_used,
-                        guided_capped,
-                        payload,
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-                seq += 1;
-                if !more {
-                    break;
-                }
-            }
-        });
-
-        // Progress + checkpoint thread (Condvar eliminates any shutdown sleep tail).
-        let prog_attempts = Arc::clone(&attempts);
-        let prog_pb = pb.clone();
-        let checkpoint = self.checkpoint.clone();
-        let prog_tracker = tracker.clone();
-        let prog_stop = Arc::clone(&stop_signal);
-        let source_name = source_name_owned;
-        let target = canonical_target_string(&self.target);
-        let prog_handle = std::thread::spawn(move || {
-            let (lock, cvar) = &*prog_stop;
-            let mut last_checkpoint = Instant::now();
-            let mut guard = lock.lock().unwrap();
-            while !*guard {
-                prog_pb.set_position(prog_attempts.0.load(Ordering::Relaxed));
-
-                if let (Some(cfg), Some(t)) = (&checkpoint, &prog_tracker)
-                    && last_checkpoint.elapsed() >= cfg.interval
-                {
-                    let pos = t.lock().unwrap().safe_position();
-                    if let Some(pos) = pos {
-                        write_checkpoint(cfg, &source_name, &pos, &target, &config_sig);
-                    }
-                    last_checkpoint = Instant::now();
-                }
-
-                let (next_guard, _) = cvar
-                    .wait_timeout(guard, Duration::from_millis(100))
-                    .unwrap();
-                guard = next_guard;
-            }
-        });
-
-        // Persistent worker threads pull work items in FIFO order. This keeps
-        // the checkpoint frontier meaningful.
-        let mut workers = Vec::with_capacity(self.thread_count);
-        for i in 0..self.thread_count {
-            let rx = rx.clone();
-            let recycle_tx = recycle_tx.clone();
-            let verifier = Arc::clone(&self.verifier);
-            let found = Arc::clone(&found);
-            let attempts = Arc::clone(&attempts);
-            let pwd = Arc::clone(&found_password);
-            let tracker = tracker.clone();
-            let batch_size = Arc::clone(&batch_size);
-            let worker_stop = Arc::clone(&stop_signal);
-
-            workers.push(
-                std::thread::Builder::new()
-                    .name(format!("cracker-{i}"))
-                    .spawn(move || {
-                        let mut dict_batch = CandidateBatch::with_capacity(4096, 64 * 1024);
-                        while let Ok(item) = rx.recv() {
-                            if found.0.load(Ordering::Relaxed) {
-                                if let WorkPayload::Batch(b) = item.payload {
-                                    let _ = recycle_tx.try_send(b);
-                                }
-                                break;
+                        let batch_started = Instant::now();
+                        let matched = match item.payload {
+                            WorkPayload::Batch(batch) => {
+                                let result = verifier.verify_batch(&batch, &stop)?;
+                                crate::formats::validate_check_result(result, batch.len(), &stop)?;
+                                attempts.0.fetch_add(result.attempts, Ordering::Relaxed);
+                                let matched =
+                                    result.matched.map(|idx| batch.get(idx).unwrap().to_vec());
+                                let _ = recycle.try_send(batch);
+                                matched
                             }
-                            let batch_started = Instant::now();
-                            let matched_pw = match item.payload {
-                                WorkPayload::Batch(batch) => {
-                                    let res = verifier.verify_batch(&batch, &found.0);
-                                    if res.attempts > 0 {
-                                        attempts.0.fetch_add(res.attempts, Ordering::Relaxed);
-                                    }
-                                    let hit =
-                                        res.matched.map(|idx| batch.get(idx).unwrap().to_vec());
-                                    let _ = recycle_tx.try_send(batch);
-                                    hit
-                                }
-                                WorkPayload::Shard(shard) => shard.execute(
-                                    &*verifier,
-                                    &found.0,
-                                    &attempts.0,
-                                    &mut dict_batch,
-                                ),
+                            WorkPayload::Shard(shard) => {
+                                shard.execute(&*verifier, &stop, &attempts.0, &mut local)?
+                            }
+                        };
+                        if let Some(bytes) = matched {
+                            let mut found = password
+                                .lock()
+                                .map_err(|_| anyhow::anyhow!("Password result lock poisoned"))?;
+                            if found.is_none() {
+                                *found = Some(bytes);
+                            }
+                            stop.store(true, Ordering::Release);
+                            break;
+                        }
+                        if !stop.load(Ordering::Acquire)
+                            && let Some(tracker) = &tracker
+                        {
+                            tracker.completed(item.seq)?;
+                        }
+                        if !item.guided_capped {
+                            let elapsed = batch_started.elapsed();
+                            let next = if elapsed < Duration::from_millis(250) {
+                                (item.adaptive_used * 2).min(65_536)
+                            } else if elapsed > Duration::from_secs(1) {
+                                (item.adaptive_used / 2).max(8)
+                            } else {
+                                item.adaptive_used
                             };
-
-                            if let Some(pw_bytes) = matched_pw {
-                                if !found.0.swap(true, Ordering::AcqRel) {
-                                    let pw = String::from_utf8_lossy(&pw_bytes).into_owned();
-                                    *pwd.lock().unwrap() = Some(pw);
-                                    let (lock, cvar) = &*worker_stop;
-                                    *lock.lock().unwrap() = true;
-                                    cvar.notify_all();
-                                }
-                                break;
-                            }
-
-                            // Only mark completed if we didn't abort mid-item.
-                            if !found.0.load(Ordering::Relaxed)
-                                && let Some(t) = &tracker
-                            {
-                                t.lock().unwrap().completed.insert(item.seq);
-                            }
-
-                            // Tune the next batch/shard without chain-doubling across workers.
-                            if !item.guided_capped {
-                                let elapsed = batch_started.elapsed();
-                                if elapsed < Duration::from_millis(250) {
-                                    let _ = batch_size.0.compare_exchange(
-                                        item.adaptive_used,
-                                        (item.adaptive_used * 2).min(65_536),
-                                        Ordering::Relaxed,
-                                        Ordering::Relaxed,
-                                    );
-                                } else if elapsed > Duration::from_secs(1) {
-                                    let _ = batch_size.0.compare_exchange(
-                                        item.adaptive_used,
-                                        (item.adaptive_used / 2).max(8),
-                                        Ordering::Relaxed,
-                                        Ordering::Relaxed,
-                                    );
-                                }
-                            }
+                            let _ = adaptive.0.compare_exchange(
+                                item.adaptive_used,
+                                next,
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                            );
                         }
-                    })?,
-            );
-        }
-        // Workers own the receivers; dropping ours lets channels close cleanly.
-        drop(rx);
-        drop(recycle_tx);
-
-        for w in workers {
-            let _ = w.join();
-        }
-
-        // Stop generator and progress thread cleanly before finalizing output.
-        found.0.store(true, Ordering::Release);
-        {
-            let (lock, cvar) = &*stop_signal;
-            *lock.lock().unwrap() = true;
-            cvar.notify_all();
-        }
-        let _ = src_handle.join();
-        let _ = prog_handle.join();
-
-        let total_attempts = attempts.0.load(Ordering::Relaxed);
-        let duration = start.elapsed();
-
+                    }
+                    Ok(())
+                })?;
+            }
+            let mut source = self.source;
+            let source_stop = Arc::clone(&stop);
+            let source_tracker = tracker.clone();
+            let source_adaptive = Arc::clone(&adaptive);
+            threads.spawn("candidate-source".into(), false, move || {
+                let mut seq = 0;
+                while !source_stop.load(Ordering::Acquire) {
+                    if let Some(tracker) = &source_tracker && !tracker.wait_for_slot(&source_stop)? { break; }
+                    let start = if source_tracker.is_some() { source.checkpoint().context("Source lost checkpoint support")? } else { String::new() };
+                    let adaptive_used = source_adaptive.0.load(Ordering::Relaxed);
+                    let (max, guided_capped) = match source.remaining_estimate() {
+                        Some(n) if n > 0 => {
+                            let guided = usize::try_from((n / (workers * 4) as u64).max(1)).unwrap_or(usize::MAX);
+                            (guided.min(adaptive_used), guided < adaptive_used)
+                        }
+                        _ => (adaptive_used, false),
+                    };
+                    let (payload, more) = if let Some(shard) = source.take_shard(max)? {
+                        (WorkPayload::Shard(Box::new(shard)), true)
+                    } else {
+                        let mut batch = recycle_rx.try_recv().unwrap_or_else(|_| CandidateBatch::with_capacity(max.min(4096), max * 12));
+                        let more = source.fill_batch(&mut batch, max)?;
+                        if batch.is_empty() {
+                            if !source_stop.load(Ordering::Acquire) {
+                                ensure!(!more, "Source returned an empty batch without exhaustion or cancellation");
+                                if let Some(tracker) = &source_tracker {
+                                    tracker.exhausted(source.checkpoint().context("Source lost checkpoint support")?)?;
+                                }
+                            }
+                            break;
+                        }
+                        (WorkPayload::Batch(batch), more)
+                    };
+                    if let Some(tracker) = &source_tracker {
+                        tracker.dispatched(seq, start, source.checkpoint().context("Source lost checkpoint support")?, !more)?;
+                    }
+                    let mut item = WorkItem { seq, adaptive_used, guided_capped, payload };
+                    loop {
+                        if source_stop.load(Ordering::Acquire) { return Ok(()); }
+                        match tx.send_timeout(item, Duration::from_millis(50)) {
+                            Ok(()) => break,
+                            Err(SendTimeoutError::Timeout(retry)) => item = retry,
+                            Err(SendTimeoutError::Disconnected(_)) => return Ok(()),
+                        }
+                    }
+                    seq += 1;
+                    if !more { break; }
+                }
+                Ok(())
+            })?;
+            drop(rx);
+            drop(recycle_tx);
+            let progress_stop = Arc::clone(&stop);
+            let progress_attempts = Arc::clone(&attempts);
+            let progress_bar = pb.clone();
+            let progress_checkpoint = checkpoint.clone();
+            let progress_tracker = tracker.clone();
+            let wakeup = Arc::clone(&threads.wakeup);
+            let interval = self
+                .checkpoint
+                .as_ref()
+                .map_or(Duration::from_secs(5), |c| c.interval);
+            threads.spawn("progress-checkpoint".into(), false, move || {
+                let mut last_save = Instant::now();
+                while !progress_stop.load(Ordering::Acquire) {
+                    progress_bar.set_position(progress_attempts.0.load(Ordering::Relaxed));
+                    if last_save.elapsed() >= interval {
+                        if let (Some(store), Some(tracker)) =
+                            (&progress_checkpoint, &progress_tracker)
+                        {
+                            store.persist(&tracker.safe_position()?)?;
+                        }
+                        last_save = Instant::now();
+                    }
+                    let guard = wakeup
+                        .0
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("Progress lock poisoned"))?;
+                    let _ = wakeup
+                        .1
+                        .wait_timeout(guard, Duration::from_millis(100))
+                        .map_err(|_| anyhow::anyhow!("Progress lock poisoned"))?;
+                }
+                Ok(())
+            })?;
+            threads.join_workers()?;
+            Ok(stop.load(Ordering::Acquire))
+        })();
+        threads.request_stop();
+        let joined = threads.join_remaining();
         pb.disable_steady_tick();
-        pb.set_position(total_attempts);
-        let found_pw = found_password.lock().unwrap().take();
-        match &found_pw {
-            Some(pw) => pb.finish_with_message(format!("Found: {pw}")),
+        let result = operation.and_then(|interrupted| joined.map(|_| interrupted));
+        let has_password = password
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Password result lock poisoned"))?
+            .is_some();
+        if let (Some(store), Some(tracker)) = (&checkpoint, &tracker)
+            && (result.is_err()
+                || (!has_password && result.as_ref().is_ok_and(|&interrupted| interrupted)))
+        {
+            // Save after all workers stop, so only completed work advances the frontier.
+            if let Err(error) = tracker
+                .safe_position()
+                .and_then(|state| store.persist(&state))
+            {
+                pb.finish_with_message("Checkpoint error");
+                return Err(error)
+                    .context("Cannot preserve checkpoint after interruption or failure");
+            }
+        }
+        let interrupted = match result {
+            Ok(interrupted) => interrupted,
+            Err(error) => {
+                pb.finish_with_message("Failed");
+                return Err(error);
+            }
+        };
+        let found = password
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Password result lock poisoned"))?
+            .take();
+        let interrupted = interrupted && found.is_none();
+        if !interrupted
+            && let Some(store) = &checkpoint
+            && let Err(error) = store.cleanup()
+        {
+            eprintln!("Warning: cannot remove completed checkpoint: {error}");
+        }
+        let count = attempts.0.load(Ordering::Relaxed);
+        let duration = started.elapsed();
+        pb.set_position(count);
+        match &found {
+            Some(bytes) => {
+                pb.finish_with_message(format!("Found: {}", crate::utils::display_password(bytes)))
+            }
+            None if interrupted => pb.finish_with_message("Interrupted"),
             None => pb.finish_with_message("Not found"),
         }
-
-        let speed = if duration.as_secs_f64() > 0.0 {
-            total_attempts as f64 / duration.as_secs_f64()
-        } else {
-            0.0
-        };
-
         Ok(CrackResult {
-            password: found_pw,
-            attempts: total_attempts,
+            password: found,
+            attempts: count,
             duration,
-            speed,
+            speed: count as f64 / duration.as_secs_f64().max(f64::EPSILON),
+            interrupted,
         })
     }
 }
 
-fn checkpoint_tmp_path(path: &Path) -> PathBuf {
-    let mut tmp = path.as_os_str().to_os_string();
-    tmp.push(".tmp");
-    PathBuf::from(tmp)
-}
-
-/// Canonicalized target path string used in checkpoint files.
 pub fn canonical_target_string(path: &Path) -> String {
     path.canonicalize()
         .unwrap_or_else(|_| path.to_path_buf())
@@ -389,92 +391,217 @@ pub fn canonical_target_string(path: &Path) -> String {
         .to_string()
 }
 
-/// Validates a 4-line checkpoint file against `target` and `source` and restores
-/// the generator state.
 pub fn restore_checkpoint(
-    ckpt_path: &Path,
+    path: &Path,
     target: &Path,
     source: &mut dyn PasswordSource,
 ) -> Result<()> {
-    let content = std::fs::read_to_string(ckpt_path)
-        .with_context(|| format!("Cannot read checkpoint {}", ckpt_path.display()))?;
-    let mut lines = content.lines();
-    let name = lines.next().unwrap_or_default();
-    let state = lines.next().unwrap_or_default();
-    let saved_target = lines.next().unwrap_or_default();
-    let saved_sig = lines.next().unwrap_or_default();
-    if !saved_target.is_empty() {
-        let current = canonical_target_string(target);
-        if saved_target != current {
-            bail!(
-                "Checkpoint belongs to target '{saved_target}', but this run targets '{current}'"
-            );
-        }
-    }
-    if name != source.name() {
-        bail!("Checkpoint belongs to attack '{name}', but this run is '{}'", source.name());
-    }
-    let current_sig = source.config_signature();
-    if !saved_sig.is_empty() && !current_sig.is_empty() && saved_sig != current_sig {
-        bail!("Checkpoint parameters do not match this run ('{saved_sig}' != '{current_sig}')");
-    }
-    source
-        .restore(state)
-        .with_context(|| format!("Invalid checkpoint state in {}", ckpt_path.display()))
+    crate::checkpoint::restore_checkpoint(path, target, source, VerifyOptions::default())
 }
 
-/// Atomically persist `"{source name}\n{state}\n{target path}\n{config signature}\n"`.
-fn write_checkpoint(
-    cfg: &CheckpointConfig,
-    source_name: &str,
-    state: &str,
-    target: &str,
-    config_signature: &str,
-) {
-    static WARN_ONCE: Once = Once::new();
-    let tmp = checkpoint_tmp_path(&cfg.path);
-    let content = format!("{source_name}\n{state}\n{target}\n{config_signature}\n");
-    let res = std::fs::write(&tmp, content).and_then(|()| std::fs::rename(&tmp, &cfg.path));
-    if let Err(err) = res {
-        WARN_ONCE.call_once(|| {
-            eprintln!("Warning: failed to write checkpoint {}: {err}", cfg.path.display());
-        });
-    }
+struct BatchState {
+    start: String,
+    completed: bool,
 }
-
-/// Tracks the batch frontier to derive a resume point that never skips
-/// unverified candidates.
-#[derive(Default)]
 struct BatchTracker {
-    /// Sequence -> source position at the batch's start.
-    in_flight: BTreeMap<u64, String>,
-    /// Sequence numbers whose batches have been fully verified.
-    completed: HashSet<u64>,
-    /// Source position after the most recently generated batch.
+    in_flight: BTreeMap<u64, BatchState>,
     next_start: String,
-    /// Whether the source has been fully generated.
     exhausted: bool,
 }
-
 impl BatchTracker {
-    /// Smallest position such that every candidate before it has been verified.
-    fn safe_position(&mut self) -> Option<String> {
-        // Drop completed batches from the front of the in-flight window.
-        while let Some((&seq, _)) = self.in_flight.iter().next() {
-            if self.completed.remove(&seq) {
-                self.in_flight.remove(&seq);
-            } else {
-                break;
-            }
+    fn new(start: String) -> Self {
+        Self {
+            in_flight: BTreeMap::new(),
+            next_start: start,
+            exhausted: false,
         }
+    }
+    fn advance(&mut self) {
+        while self
+            .in_flight
+            .first_key_value()
+            .is_some_and(|(_, state)| state.completed)
+        {
+            self.in_flight.pop_first();
+        }
+    }
+    fn safe_position(&self) -> String {
+        self.in_flight
+            .first_key_value()
+            .map_or_else(|| self.next_start.clone(), |(_, state)| state.start.clone())
+    }
+}
+struct Frontier {
+    state: Mutex<BatchTracker>,
+    available: Condvar,
+    limit: usize,
+}
+impl Frontier {
+    fn new(start: String, limit: usize) -> Self {
+        Self {
+            state: Mutex::new(BatchTracker::new(start)),
+            available: Condvar::new(),
+            limit,
+        }
+    }
+    fn wait_for_slot(&self, stop: &AtomicBool) -> Result<bool> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Checkpoint frontier lock poisoned"))?;
+        while state.in_flight.len() >= self.limit && !stop.load(Ordering::Acquire) {
+            state = self
+                .available
+                .wait_timeout(state, Duration::from_millis(50))
+                .map_err(|_| anyhow::anyhow!("Checkpoint frontier lock poisoned"))?
+                .0;
+        }
+        Ok(!stop.load(Ordering::Acquire))
+    }
+    fn dispatched(&self, seq: u64, start: String, next: String, exhausted: bool) -> Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Checkpoint frontier lock poisoned"))?;
+        ensure!(!state.exhausted, "Cannot dispatch work after source exhaustion");
+        ensure!(state.in_flight.len() < self.limit, "Checkpoint frontier window exceeded");
+        ensure!(
+            state
+                .in_flight
+                .insert(
+                    seq,
+                    BatchState {
+                        start,
+                        completed: false
+                    }
+                )
+                .is_none(),
+            "Duplicate work sequence"
+        );
+        state.next_start = next;
+        state.exhausted = exhausted;
+        Ok(())
+    }
+    fn completed(&self, seq: u64) -> Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Checkpoint frontier lock poisoned"))?;
+        state
+            .in_flight
+            .get_mut(&seq)
+            .context("Unknown completed work sequence")?
+            .completed = true;
+        state.advance();
+        self.available.notify_all();
+        Ok(())
+    }
+    fn exhausted(&self, next: String) -> Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Checkpoint frontier lock poisoned"))?;
+        state.next_start = next;
+        state.exhausted = true;
+        Ok(())
+    }
+    fn safe_position(&self) -> Result<String> {
+        Ok(self
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Checkpoint frontier lock poisoned"))?
+            .safe_position())
+    }
+}
 
-        if let Some((_, start)) = self.in_flight.iter().next() {
-            Some(start.clone())
-        } else if self.exhausted {
-            None
-        } else {
-            Some(self.next_start.clone())
+struct TrackedThread {
+    name: String,
+    worker: bool,
+    handle: std::thread::JoinHandle<Result<()>>,
+}
+struct ThreadGroup {
+    stop: Arc<AtomicBool>,
+    wakeup: Arc<(Mutex<()>, Condvar)>,
+    handles: Vec<TrackedThread>,
+}
+impl ThreadGroup {
+    fn new(stop: Arc<AtomicBool>) -> Self {
+        Self {
+            stop,
+            wakeup: Arc::new((Mutex::new(()), Condvar::new())),
+            handles: Vec::new(),
         }
+    }
+    fn spawn(
+        &mut self,
+        name: String,
+        worker: bool,
+        job: impl FnOnce() -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        let stop = Arc::clone(&self.stop);
+        let wakeup = Arc::clone(&self.wakeup);
+        let label = name.clone();
+        let handle = std::thread::Builder::new()
+            .name(name.clone())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+                    .unwrap_or_else(|panic| {
+                        Err(anyhow::anyhow!("{label} thread panicked: {}", panic_message(panic)))
+                    });
+                if result.is_err() {
+                    stop.store(true, Ordering::Release);
+                    wakeup.1.notify_all();
+                }
+                result
+            })
+            .with_context(|| format!("Cannot spawn {name} thread"))?;
+        self.handles.push(TrackedThread {
+            name,
+            worker,
+            handle,
+        });
+        Ok(())
+    }
+    fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.wakeup.1.notify_all();
+    }
+    fn join_workers(&mut self) -> Result<()> {
+        let (workers, remaining): (Vec<_>, Vec<_>) = self.handles.drain(..).partition(|h| h.worker);
+        self.handles = remaining;
+        join_threads(workers)
+    }
+    fn join_remaining(&mut self) -> Result<()> {
+        join_threads(std::mem::take(&mut self.handles))
+    }
+}
+impl Drop for ThreadGroup {
+    fn drop(&mut self) {
+        self.request_stop();
+        let _ = self.join_remaining();
+    }
+}
+fn join_threads(handles: Vec<TrackedThread>) -> Result<()> {
+    let mut first_error = None;
+    for TrackedThread { name, handle, .. } in handles {
+        let result = handle.join().unwrap_or_else(|panic| {
+            Err(anyhow::anyhow!("{name} thread panicked: {}", panic_message(panic)))
+        });
+        if let Err(error) = result
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+fn panic_message(panic: Box<dyn Any + Send>) -> String {
+    if let Some(message) = panic.downcast_ref::<String>() {
+        message.clone()
+    } else if let Some(message) = panic.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else {
+        "unknown panic".to_owned()
     }
 }
 
@@ -506,106 +633,4 @@ fn build_progress_bar(total: Option<u64>) -> ProgressBar {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::generators::PasswordSource;
-    use crate::generators::rules::{Rule, RuleSource};
-    use std::io::Write;
-    use tempfile::NamedTempFile;
-
-    #[test]
-    fn batch_tracker_advances_frontier_in_order() {
-        let mut tracker = BatchTracker {
-            next_start: "pos0".into(),
-            ..Default::default()
-        };
-        tracker.in_flight.insert(0, "pos0".into());
-        tracker.in_flight.insert(1, "pos1".into());
-        tracker.in_flight.insert(2, "pos2".into());
-        tracker.next_start = "pos3".into();
-
-        // Completing 1 out-of-order cannot advance past 0.
-        tracker.completed.insert(1);
-        assert_eq!(tracker.safe_position().as_deref(), Some("pos0"));
-
-        // Completing 0 advances past both 0 and 1 to 2.
-        tracker.completed.insert(0);
-        assert_eq!(tracker.safe_position().as_deref(), Some("pos2"));
-
-        // Completing 2 empties in-flight; returns next_start unless exhausted.
-        tracker.completed.insert(2);
-        assert_eq!(tracker.safe_position().as_deref(), Some("pos3"));
-
-        tracker.exhausted = true;
-        assert_eq!(tracker.safe_position(), None);
-    }
-
-    #[test]
-    fn checkpoint_tmp_path_appends_extension_safely() {
-        assert_eq!(
-            checkpoint_tmp_path(Path::new("/tmp/state.ckpt")),
-            PathBuf::from("/tmp/state.ckpt.tmp")
-        );
-        assert_eq!(
-            checkpoint_tmp_path(Path::new("/tmp/state.tmp")),
-            PathBuf::from("/tmp/state.tmp.tmp")
-        );
-    }
-
-    #[test]
-    fn rule_source_checkpoint_and_restore_lossless_via_batch() {
-        let mut dict = NamedTempFile::new().unwrap();
-        writeln!(dict, "alpha").unwrap();
-        writeln!(dict, "beta").unwrap();
-        let path = dict.path().to_path_buf();
-
-        let rules = vec![Rule::Capitalize, Rule::AppendDigits(1), Rule::Upper];
-        let mut full = RuleSource::new(&path, rules.clone()).unwrap();
-        let mut expected = Vec::new();
-        let mut batch = CandidateBatch::new();
-        while full.fill_batch(&mut batch, 2) {
-            for item in &batch {
-                expected.push(item.to_vec());
-            }
-        }
-
-        let mut split = RuleSource::new(&path, rules.clone()).unwrap();
-        split.fill_batch(&mut batch, 2);
-        let mut got: Vec<Vec<u8>> = batch.iter().map(|b| b.to_vec()).collect();
-        let ckpt = split.checkpoint().unwrap();
-
-        let mut resumed = RuleSource::new(&path, rules).unwrap();
-        resumed.restore(&ckpt).unwrap();
-        while resumed.fill_batch(&mut batch, 2) {
-            for item in &batch {
-                got.push(item.to_vec());
-            }
-        }
-        assert_eq!(got, expected);
-    }
-
-    #[test]
-    fn restore_checkpoint_validates_target_attack_and_signature() {
-        let mut dict = NamedTempFile::new().unwrap();
-        writeln!(dict, "alpha").unwrap();
-        let dict_path = dict.path().to_path_buf();
-        let target = Path::new("examples/test.zip");
-        let target_str = canonical_target_string(target);
-
-        let mut src = RuleSource::new(&dict_path, vec![Rule::Upper]).unwrap();
-        let state = src.checkpoint().unwrap();
-        let sig = src.config_signature();
-
-        let ckpt = NamedTempFile::new().unwrap();
-        std::fs::write(ckpt.path(), format!("hybrid\n{state}\n{target_str}\n{sig}\n")).unwrap();
-        restore_checkpoint(ckpt.path(), target, &mut src).unwrap();
-        assert_eq!(src.checkpoint().as_deref(), Some(state.as_str()));
-
-        // Mismatched signature is rejected.
-        let mut wrong_sig_src = RuleSource::new(&dict_path, vec![Rule::Lower]).unwrap();
-        assert!(restore_checkpoint(ckpt.path(), target, &mut wrong_sig_src).is_err());
-
-        // Mismatched target is rejected.
-        assert!(restore_checkpoint(ckpt.path(), Path::new("examples/test.pdf"), &mut src).is_err());
-    }
-}
+mod tests;

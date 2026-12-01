@@ -53,9 +53,11 @@ password-cracking -f document.zip dictionary -w rockyou.txt --dedup
 cat passwords.txt | password-cracking -f document.zip dictionary -w -
 ```
 
-对于文件和目录，词表通过 mmap 按字节偏移读取，文件大小不会增加内存占用。
-每行会去掉首尾空白，空行和以 `#` 开头的行会跳过。候选按字节处理，因此非 UTF-8
-词表也能使用。传入 `-w -` 可从标准输入流式读取（不支持与 `--resume` 断点续传并用）。
+文件和目录使用 mmap 按字节读取，不把整份词表复制到堆；实际 RSS 受操作系统映射页面影响。
+默认去掉首尾空白，跳过空行和 `#` 开头的行。加入 `--raw` 只去掉行结束符，保留
+空格、`#` 前缀和空密码。候选保留原始字节，支持非 UTF-8 词表。
+`--dedup` 按完整字节去重，内存随唯一候选的总字节数增长。
+stdin 会及时提交已读候选，命中或取消时无需等待 EOF；stdin 不支持检查点。
 
 ### 暴力破解
 
@@ -69,6 +71,8 @@ password-cracking -f document.zip brute-force -c digits --min-length 1 --max-len
 # 自定义字符集
 password-cracking -f document.zip brute-force -c "abc123!@#" --min-length 1 --max-length 8
 ```
+
+自定义字符集按 Unicode 字符枚举并去重，长度按字符计算，最大 20 个字符。
 
 单个长度的密钥空间为 `字符集大小 ^ 长度`。每增加一位，工作量就乘以字符集大小。
 
@@ -92,11 +96,11 @@ password-cracking -f document.zip mask -m "what??"
 | `?d` | 数字 | 10 |
 | `?l` | 小写字母 | 26 |
 | `?u` | 大写字母 | 26 |
-| `?s` | 可打印特殊字符 | 31 |
-| `?a` | 可打印 ASCII | 93 |
+| `?s` | 可打印特殊字符 | 33 |
+| `?a` | 可打印 ASCII | 95 |
 | `??` | 字面量 `?` | 1 |
 
-其他字符按字面量处理。一个 Mask 最多包含 128 个位置。
+其他字符按字面量处理并保留 UTF-8 编码，输出密码最多 128 字节。`?s` 包含空格和反斜杠，`?a` 覆盖全部 95 个可打印 ASCII 字符。
 
 ### 混合
 
@@ -119,13 +123,27 @@ password-cracking -f document.zip hybrid -w passwords.txt \
 作用于原单词，不会叠加。使用 `--capitalize --l33t` 时，`password` 会生成
 `password`、`Password` 和 `p@$$w0rd`。
 
+显式加入 `--chain-rules` 后，规则按固定顺序叠加：首字母大写、upper、lower、
+toggle-case、l33t、reverse、duplicate，最后追加数字。原词仍会尝试。例如：
+
+```bash
+password-cracking -f document.docx hybrid -w passwords.txt \
+  --chain-rules --capitalize --append-digits 99
+```
+
+`password` 会生成 `password`、`Password`、`Password0` 到 `Password99`。
+大小写和反转规则支持 Unicode 字符；非 UTF-8 词的反转保留字节语义。
+
 ## 选项
 
 | 选项 | 短选项 | 说明 |
 |------|--------|------|
 | `--file <PATH>` | `-f` | 目标文件 |
 | `--threads <N>` | `-t` | worker 线程数（默认使用全部逻辑核心） |
-| `--quiet` | `-q` | 只输出结果 |
+| `--quiet` | `-q` | 输出原始密码字节及一个行结束符 |
+| `--password-hex` | | 用十六进制输出密码 |
+| `--raw` | | 字典/混合模式保留原始词表行 |
+| `--chain-rules` | | 混合模式叠加规则 |
 | `--checkpoint <PATH>` | | 将进度保存到文件 |
 | `--resume` | | 从检查点继续 |
 | `--checkpoint-interval <SECS>` | | 写入检查点的间隔秒数（默认 5） |
@@ -142,34 +160,33 @@ password-cracking dictionary -w passwords.txt -f document.zip -t 4
 
 ## 检查点
 
-字典、暴力、Mask 和混合攻击都支持中断后继续。
+字典文件/目录、暴力、Mask 和混合攻击都支持中断续跑。stdin 不支持检查点选项。
 
 ```bash
-# 开始运行，每 5 秒写入一次检查点
 password-cracking -f document.pdf brute-force -c alnum --min-length 1 --max-length 8 \
   --checkpoint progress.ck
 
-# Ctrl-C 或重启后继续
 password-cracking -f document.pdf brute-force -c alnum --min-length 1 --max-length 8 \
   --checkpoint progress.ck --resume
 ```
 
-检查点保存已验证的前沿，即最早一个尚未完成批次的起点。续跑从该批次开始。强制终止最多丢失一个检查点间隔加上正在处理的批次。
+引擎在开始时写入检查点，运行时定期更新，收到 SIGINT/SIGTERM 后保存已验证前沿再退出。
+前沿是最早一个尚未完成批次的起点。续跑可能重试该批次和后面乱序完成的批次，
+不会主动跳过尚未验证的候选。强制终止可能丢失最近一次周期写入之后的进度。
 
-检查点文件包含四行：
+检查点采用版本 1 JSON，包含攻击模式、模式内部位置、生成参数指纹、目标及所有
+词表的 SHA-256 内容指纹和规范化路径，以及 `--pdf-owner` 等校验选项。路径按字节
+编码，支持非 UTF-8 文件名。创建或恢复检查点时会扫描输入文件计算指纹，大词表会
+增加启动时间。输入内容（包括等长修改）、文件集合、攻击参数或校验选项变化时会
+拒绝续跑。
 
-```text
-brute-force
-5:0,0,0,0:1
-/absolute/path/to/document.pdf
-charset=303132333435363738396162...;min=1;max=8
-```
+检查点路径不能与输入文件重名，也不能通过符号链接或硬链接指向输入。
+词表目录内的 `.txt` 检查点会被拒绝，因为下一次运行会把它当作词表。
+写入使用唯一的同目录临时文件和原子替换，不覆盖或删除无关文件。成功或穷尽后
+清理本次运行的检查点，中断和失败时保留。
 
-四行分别是攻击模式、模式内部位置、目标文件路径和攻击参数签名（字符集、掩码、词表、变异规则）。如果攻击模式、目标文件或参数签名不一致，
-续跑会拒绝启动。
-
-搜索结束后程序会删除检查点，无论是找到密码还是耗尽密钥空间。字典续跑假设词表
-内容没有变化。续跑后 `--dedup` 不会重建去重集合，因此程序可能重复检查部分候选。
+旧四行检查点无法核对输入内容和校验选项，因此不再接受；升级后请开始新的检查点。
+运行期间保持所有输入文件不变。续跑不重建去重集合，因此可能再次检查重复词。
 
 ## 字符集
 
@@ -178,9 +195,9 @@ charset=303132333435363738396162...;min=1;max=8
 | `digits` | `0123456789` | 10 |
 | `lower` | `abcdefghijklmnopqrstuvwxyz` | 26 |
 | `upper` | `ABCDEFGHIJKLMNOPQRSTUVWXYZ` | 26 |
-| `special` | 标点和符号 | 31 |
+| `special` | 标点和符号 | 33 |
 | `alnum` | 数字、小写和大写字母 | 62 |
-| `all` | 数字、小写、大写和特殊字符 | 93 |
+| `all` | 数字、小写、大写和特殊字符 | 95 |
 
 其他值会作为自定义字符集，其中的重复字符会自动按首次出现的顺序去重。
 
@@ -202,7 +219,8 @@ L33t 替换规则：`a` 替换为 `@`，`e` 替换为 `3`，`i` 替换为 `1`，
 
 ## 脚本调用
 
-静默模式把密码写到 stdout，诊断信息写到 stderr。
+静默模式把原始密码字节写到 stdout，并追加一个换行；诊断信息写到 stderr。
+二进制密码或包含行结束符的密码可加入 `--password-hex`，得到可安全存入脚本变量的十六进制文本。
 
 ```bash
 PASSWORD=$(password-cracking -q -f document.zip dictionary -w passwords.txt)
@@ -213,6 +231,8 @@ PASSWORD=$(password-cracking -q -f document.zip dictionary -w passwords.txt)
 | `0` | 找到密码 |
 | `1` | 搜索完成，未找到密码 |
 | `2` | 输入无效或运行错误 |
+| `130` | SIGINT 中断（保存可用检查点） |
+| `143` | SIGTERM 中断（保存可用检查点） |
 
 使用 `-q` 且未找到密码时，stdout 为空，stderr 输出 `not found`。
 
@@ -295,6 +315,7 @@ done
 | `Unsupported Office encryption version` | 文件使用旧版 CryptoAPI/ECMA-376 加密。 |
 | `Checkpoint belongs to target ...` | 检查点属于另一个文件。使用新的检查点路径。 |
 | `Checkpoint parameters do not match ...` | 字符集、掩码、词表或规则与保存检查点时不一致。 |
-| 续跑后没有找到本应存在的密码 | 词表文件的内容在两次运行之间发生了变化。 |
+| 续跑提示内容变化 | 输入的 SHA-256 指纹不同，请开始新的检查点。 |
+| 旧检查点被拒绝 | 四行格式缺少完整身份信息，请开始新的检查点。 |
 | Office 耗时很长 | 每个候选约需 10 万次哈希迭代。请使用字典或混合攻击。 |
 | 没有进度条 | stdout 不是终端。 |

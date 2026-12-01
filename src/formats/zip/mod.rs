@@ -89,6 +89,16 @@ impl ZipVerifier {
         for i in 0..archive.len() {
             let entry = archive.by_index_raw(i)?;
             if entry.encrypted() {
+                anyhow::ensure!(
+                    matches!(
+                        entry.compression(),
+                        zip::CompressionMethod::Stored
+                            | zip::CompressionMethod::Deflated
+                            | zip::CompressionMethod::Aes
+                    ),
+                    "Unsupported ZIP compression method: {:?}",
+                    entry.compression()
+                );
                 let is_aes = entry.compression() == zip::CompressionMethod::Aes
                     || entry
                         .extra_data_fields()
@@ -281,35 +291,49 @@ fn verify_archive_entries<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     indices: &[usize],
     password: &[u8],
-) -> bool {
+    stop: Option<&AtomicBool>,
+) -> Result<bool> {
     let mut buf = [0u8; 8192];
     for &index in indices {
+        if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+            return Ok(false);
+        }
         match archive.by_index_decrypt(index, password) {
             Ok(mut reader) => loop {
+                if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+                    return Ok(false);
+                }
                 match reader.read(&mut buf) {
                     Ok(0) => break,
                     Ok(_) => {}
-                    Err(_) => return false,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
+                        ) =>
+                    {
+                        return Ok(false);
+                    }
+                    Err(err) => return Err(err).context("Failed to read encrypted ZIP entry"),
                 }
             },
-            Err(_) => return false,
+            Err(zip::result::ZipError::InvalidPassword) => return Ok(false),
+            Err(zip::result::ZipError::Io(err))
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                return Ok(false);
+            }
+            Err(err) => return Err(err).context("Failed to open encrypted ZIP entry"),
         }
     }
-    true
+    Ok(true)
 }
 
-impl PasswordVerifier for ZipVerifier {
-    fn quick_check(&self, password: &[u8]) -> bool {
-        if !self.zipcrypto_checks.is_empty() {
-            return self.quick_check_zipcrypto(password);
-        }
-        match &self.aes_check {
-            Some(params) => aes_quick_check_single(password, params),
-            None => true,
-        }
-    }
-
-    fn verify(&self, password: &[u8]) -> bool {
+impl ZipVerifier {
+    fn verify_with_stop(&self, password: &[u8], stop: Option<&AtomicBool>) -> Result<bool> {
         use std::cell::RefCell;
 
         enum CachedArchive {
@@ -318,10 +342,15 @@ impl PasswordVerifier for ZipVerifier {
         }
 
         impl CachedArchive {
-            fn verify(&mut self, indices: &[usize], password: &[u8]) -> bool {
+            fn verify(
+                &mut self,
+                indices: &[usize],
+                password: &[u8],
+                stop: Option<&AtomicBool>,
+            ) -> Result<bool> {
                 match self {
-                    Self::Mem(a) => verify_archive_entries(a, indices, password),
-                    Self::Disk(a) => verify_archive_entries(a, indices, password),
+                    Self::Mem(a) => verify_archive_entries(a, indices, password, stop),
+                    Self::Disk(a) => verify_archive_entries(a, indices, password, stop),
                 }
             }
         }
@@ -335,23 +364,19 @@ impl PasswordVerifier for ZipVerifier {
         ARCHIVE_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
             if let Some(pos) = cache.iter().position(|(id, _)| *id == self.id) {
-                return cache[pos].1.verify(&self.encrypted_indices, password);
+                return cache[pos].1.verify(&self.encrypted_indices, password, stop);
             }
 
             let entry = match &self.source {
                 ZipSource::Memory(bytes) => {
-                    let Ok(a) = ZipArchive::new(Cursor::new(Arc::clone(bytes))) else {
-                        return false;
-                    };
+                    let a = ZipArchive::new(Cursor::new(Arc::clone(bytes)))
+                        .context("Failed to reopen cached ZIP")?;
                     CachedArchive::Mem(a)
                 }
                 ZipSource::File(path) => {
-                    let Ok(f) = File::open(path) else {
-                        return false;
-                    };
-                    let Ok(a) = ZipArchive::new(f) else {
-                        return false;
-                    };
+                    let f = File::open(path)
+                        .with_context(|| format!("Failed to reopen ZIP {}", path.display()))?;
+                    let a = ZipArchive::new(f).context("Failed to reopen ZIP archive")?;
                     CachedArchive::Disk(a)
                 }
             };
@@ -361,11 +386,29 @@ impl PasswordVerifier for ZipVerifier {
             }
             cache.push((self.id, entry));
             let last = cache.len() - 1;
-            cache[last].1.verify(&self.encrypted_indices, password)
+            cache[last]
+                .1
+                .verify(&self.encrypted_indices, password, stop)
         })
     }
+}
 
-    fn verify_batch(&self, batch: &CandidateBatch, stop: &AtomicBool) -> BatchCheckResult {
+impl PasswordVerifier for ZipVerifier {
+    fn quick_check(&self, password: &[u8]) -> bool {
+        if !self.zipcrypto_checks.is_empty() {
+            return self.quick_check_zipcrypto(password);
+        }
+        match &self.aes_check {
+            Some(params) => aes_quick_check_single(password, params),
+            None => true,
+        }
+    }
+
+    fn verify(&self, password: &[u8]) -> Result<bool> {
+        self.verify_with_stop(password, None)
+    }
+
+    fn verify_batch(&self, batch: &CandidateBatch, stop: &AtomicBool) -> Result<BatchCheckResult> {
         let len = batch.len();
         let mut attempts = 0u64;
 
@@ -373,10 +416,10 @@ impl PasswordVerifier for ZipVerifier {
             let mut i = 0usize;
             while i + 4 <= len {
                 if i & 63 == 0 && stop.load(Ordering::Relaxed) {
-                    return BatchCheckResult {
+                    return Ok(BatchCheckResult {
                         matched: None,
                         attempts,
-                    };
+                    });
                 }
                 let p0 = batch.get(i).unwrap();
                 let p1 = batch.get(i + 1).unwrap();
@@ -412,12 +455,12 @@ impl PasswordVerifier for ZipVerifier {
                     attempts += 1;
                     if (mask & (1 << lane)) != 0
                         && self.quick_check_zipcrypto_rest(cand)
-                        && self.verify(cand)
+                        && self.verify_with_stop(cand, Some(stop))?
                     {
-                        return BatchCheckResult {
+                        return Ok(BatchCheckResult {
                             matched: Some(i + lane),
                             attempts,
-                        };
+                        });
                     }
                 }
                 i += 4;
@@ -429,28 +472,28 @@ impl PasswordVerifier for ZipVerifier {
                 }
                 let pw = batch.get(i).unwrap();
                 attempts += 1;
-                if self.quick_check_zipcrypto(pw) && self.verify(pw) {
-                    return BatchCheckResult {
+                if self.quick_check_zipcrypto(pw) && self.verify_with_stop(pw, Some(stop))? {
+                    return Ok(BatchCheckResult {
                         matched: Some(i),
                         attempts,
-                    };
+                    });
                 }
                 i += 1;
             }
-            return BatchCheckResult {
+            return Ok(BatchCheckResult {
                 matched: None,
                 attempts,
-            };
+            });
         }
 
         if let Some(params) = &self.aes_check {
             let mut i = 0usize;
             while i + 4 <= len {
                 if stop.load(Ordering::Relaxed) {
-                    return BatchCheckResult {
+                    return Ok(BatchCheckResult {
                         matched: None,
                         attempts,
-                    };
+                    });
                 }
                 let p0 = batch.get(i).unwrap();
                 let p1 = batch.get(i + 1).unwrap();
@@ -465,11 +508,11 @@ impl PasswordVerifier for ZipVerifier {
                 let cands = [p0, p1, p2, p3];
                 for (lane, &cand) in cands.iter().enumerate() {
                     attempts += 1;
-                    if (mask & (1 << lane)) != 0 && self.verify(cand) {
-                        return BatchCheckResult {
+                    if (mask & (1 << lane)) != 0 && self.verify_with_stop(cand, Some(stop))? {
+                        return Ok(BatchCheckResult {
                             matched: Some(i + lane),
                             attempts,
-                        };
+                        });
                     }
                 }
                 i += 4;
@@ -480,18 +523,18 @@ impl PasswordVerifier for ZipVerifier {
                 }
                 let pw = batch.get(i).unwrap();
                 attempts += 1;
-                if aes_quick_check_single(pw, params) && self.verify(pw) {
-                    return BatchCheckResult {
+                if aes_quick_check_single(pw, params) && self.verify_with_stop(pw, Some(stop))? {
+                    return Ok(BatchCheckResult {
                         matched: Some(i),
                         attempts,
-                    };
+                    });
                 }
                 i += 1;
             }
-            return BatchCheckResult {
+            return Ok(BatchCheckResult {
                 matched: None,
                 attempts,
-            };
+            });
         }
 
         for (idx, pw) in batch.iter().enumerate() {
@@ -499,17 +542,17 @@ impl PasswordVerifier for ZipVerifier {
                 break;
             }
             attempts += 1;
-            if self.verify(pw) {
-                return BatchCheckResult {
+            if self.verify_with_stop(pw, Some(stop))? {
+                return Ok(BatchCheckResult {
                     matched: Some(idx),
                     attempts,
-                };
+                });
             }
         }
-        BatchCheckResult {
+        Ok(BatchCheckResult {
             matched: None,
             attempts,
-        }
+        })
     }
 
     fn verify_prefix_group(
@@ -517,7 +560,7 @@ impl PasswordVerifier for ZipVerifier {
         prefix: &[u8],
         last_bytes: &[u8],
         stop: &AtomicBool,
-    ) -> BatchCheckResult {
+    ) -> Result<BatchCheckResult> {
         if let Some(primary) = self.zipcrypto_checks.first() {
             let base_keys = ZipCryptoKeys::from_password(prefix);
             let mut pbuf = PrefixBuf::new(prefix);
@@ -528,10 +571,10 @@ impl PasswordVerifier for ZipVerifier {
 
             while i + 4 <= len {
                 if i & 63 == 0 && stop.load(Ordering::Relaxed) {
-                    return BatchCheckResult {
+                    return Ok(BatchCheckResult {
                         matched: None,
                         attempts,
-                    };
+                    });
                 }
                 let mut k0 = base_keys;
                 let mut k1 = base_keys;
@@ -565,11 +608,13 @@ impl PasswordVerifier for ZipVerifier {
                     attempts += 1;
                     if (mask & (1 << lane)) != 0 {
                         let cand = pbuf.with_last(last_bytes[i + lane]);
-                        if self.quick_check_zipcrypto_rest(cand) && self.verify(cand) {
-                            return BatchCheckResult {
+                        if self.quick_check_zipcrypto_rest(cand)
+                            && self.verify_with_stop(cand, Some(stop))?
+                        {
+                            return Ok(BatchCheckResult {
                                 matched: Some(i + lane),
                                 attempts,
-                            };
+                            });
                         }
                     }
                 }
@@ -577,25 +622,30 @@ impl PasswordVerifier for ZipVerifier {
             }
 
             while i < len {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
                 let mut k = base_keys;
                 k.update(last_bytes[i]);
                 attempts += 1;
                 if k.check_header(primary) {
                     let cand = pbuf.with_last(last_bytes[i]);
-                    if self.quick_check_zipcrypto_rest(cand) && self.verify(cand) {
-                        return BatchCheckResult {
+                    if self.quick_check_zipcrypto_rest(cand)
+                        && self.verify_with_stop(cand, Some(stop))?
+                    {
+                        return Ok(BatchCheckResult {
                             matched: Some(i),
                             attempts,
-                        };
+                        });
                     }
                 }
                 i += 1;
             }
 
-            return BatchCheckResult {
+            return Ok(BatchCheckResult {
                 matched: None,
                 attempts,
-            };
+            });
         }
 
         // For AES, build batch or interleave 4-way directly when prefix fits on stack.
@@ -614,10 +664,10 @@ impl PasswordVerifier for ZipVerifier {
 
             while i + 4 <= len {
                 if stop.load(Ordering::Relaxed) {
-                    return BatchCheckResult {
+                    return Ok(BatchCheckResult {
                         matched: None,
                         attempts,
-                    };
+                    });
                 }
                 b0[prefix.len()] = last_bytes[i];
                 b1[prefix.len()] = last_bytes[i + 1];
@@ -633,11 +683,11 @@ impl PasswordVerifier for ZipVerifier {
                 let slices = [&b0[..clen], &b1[..clen], &b2[..clen], &b3[..clen]];
                 for (lane, &cand) in slices.iter().enumerate() {
                     attempts += 1;
-                    if (mask & (1 << lane)) != 0 && self.verify(cand) {
-                        return BatchCheckResult {
+                    if (mask & (1 << lane)) != 0 && self.verify_with_stop(cand, Some(stop))? {
+                        return Ok(BatchCheckResult {
                             matched: Some(i + lane),
                             attempts,
-                        };
+                        });
                     }
                 }
                 i += 4;
@@ -648,18 +698,20 @@ impl PasswordVerifier for ZipVerifier {
                 }
                 b0[prefix.len()] = last_bytes[i];
                 attempts += 1;
-                if aes_quick_check_single(&b0[..clen], params) && self.verify(&b0[..clen]) {
-                    return BatchCheckResult {
+                if aes_quick_check_single(&b0[..clen], params)
+                    && self.verify_with_stop(&b0[..clen], Some(stop))?
+                {
+                    return Ok(BatchCheckResult {
                         matched: Some(i),
                         attempts,
-                    };
+                    });
                 }
                 i += 1;
             }
-            return BatchCheckResult {
+            return Ok(BatchCheckResult {
                 matched: None,
                 attempts,
-            };
+            });
         }
 
         // Default fallback
@@ -671,17 +723,17 @@ impl PasswordVerifier for ZipVerifier {
             }
             let cand = pbuf.with_last(b);
             attempts += 1;
-            if self.quick_check(cand) && self.verify(cand) {
-                return BatchCheckResult {
+            if self.quick_check(cand) && self.verify_with_stop(cand, Some(stop))? {
+                return Ok(BatchCheckResult {
                     matched: Some(idx),
                     attempts,
-                };
+                });
             }
         }
-        BatchCheckResult {
+        Ok(BatchCheckResult {
             matched: None,
             attempts,
-        }
+        })
     }
 
     fn format_name(&self) -> &'static str {

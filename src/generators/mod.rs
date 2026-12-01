@@ -7,6 +7,9 @@ pub mod dictionary;
 pub mod mask;
 pub mod rules;
 
+#[cfg(test)]
+mod tests;
+
 /// Reusable flat buffer holding a batch of candidate passwords without
 /// per-candidate heap allocations.
 #[derive(Debug, Default, Clone)]
@@ -156,6 +159,12 @@ pub enum WorkShard {
         indices: [usize; 20],
         count: u64,
     },
+    UnicodeBruteForce {
+        charset: Arc<[Vec<u8>]>,
+        len: usize,
+        indices: [usize; 20],
+        count: u64,
+    },
     Mask {
         positions: Arc<[Vec<u8>]>,
         indices: [u16; 128],
@@ -166,7 +175,14 @@ pub enum WorkShard {
         mmap: Arc<Mmap>,
         start: usize,
         end: usize,
+        raw: bool,
     },
+}
+
+struct ShardContext<'a> {
+    verifier: &'a dyn crate::formats::PasswordVerifier,
+    stop: &'a std::sync::atomic::AtomicBool,
+    attempts: &'a std::sync::atomic::AtomicU64,
 }
 
 impl WorkShard {
@@ -178,7 +194,12 @@ impl WorkShard {
         stop: &std::sync::atomic::AtomicBool,
         global_attempts: &std::sync::atomic::AtomicU64,
         local_batch: &mut CandidateBatch,
-    ) -> Option<Vec<u8>> {
+    ) -> Result<Option<Vec<u8>>> {
+        let context = ShardContext {
+            verifier,
+            stop,
+            attempts: global_attempts,
+        };
         match self {
             Self::BruteForce {
                 charset,
@@ -208,15 +229,25 @@ impl WorkShard {
                 stop,
                 global_attempts,
             ),
-            Self::DictSlice { mmap, start, end } => dictionary::execute_shard(
-                &mmap,
-                start,
-                end,
-                verifier,
-                stop,
-                global_attempts,
+            Self::UnicodeBruteForce {
+                charset,
+                len,
+                indices,
+                count,
+            } => brute_force::execute_unicode_shard(
+                &charset,
+                len,
+                indices,
+                count,
+                &context,
                 local_batch,
             ),
+            Self::DictSlice {
+                mmap,
+                start,
+                end,
+                raw,
+            } => dictionary::execute_shard(&mmap, start, end, raw, &context, local_batch),
         }
     }
 }
@@ -243,13 +274,13 @@ pub trait PasswordSource: Send {
     /// Fills up to `max` candidates into `batch`. Returns `false` when the
     /// source is exhausted (the batch may still contain a final partial set).
     /// Implementations should call `batch.clear()` before filling.
-    fn fill_batch(&mut self, batch: &mut CandidateBatch, max: usize) -> bool;
+    fn fill_batch(&mut self, batch: &mut CandidateBatch, max: usize) -> Result<bool>;
 
     /// Optionally yields a compact work shard so workers can generate or scan
     /// candidates in parallel. Returning `None` falls back to `fill_batch`.
     #[doc(hidden)]
-    fn take_shard(&mut self, _max: usize) -> Option<WorkShard> {
-        None
+    fn take_shard(&mut self, _max: usize) -> Result<Option<WorkShard>> {
+        Ok(None)
     }
 
     /// Estimated total candidates for progress display. `None` if unknown.
@@ -275,6 +306,14 @@ pub trait PasswordSource: Send {
 
     /// Human-readable name for logging.
     fn name(&self) -> &str;
+
+    /// Inputs used for checkpoint path protection and content fingerprints.
+    fn input_paths(&self) -> Vec<std::path::PathBuf> {
+        Vec::new()
+    }
+
+    /// Supplies cancellation to sources with blocking input.
+    fn set_cancellation(&mut self, _stop: Arc<std::sync::atomic::AtomicBool>) {}
 }
 
 /// Configuration for the password generator.
@@ -286,6 +325,10 @@ pub enum GeneratorMode {
         /// with unique passwords), so it is off by default.
         dedup: bool,
     },
+    DictionaryWithOptions {
+        path: std::path::PathBuf,
+        options: dictionary::DictionaryOptions,
+    },
     BruteForce {
         charset: String,
         min_length: usize,
@@ -294,6 +337,12 @@ pub enum GeneratorMode {
     Hybrid {
         dictionary_path: std::path::PathBuf,
         rules: Vec<rules::Rule>,
+    },
+    HybridWithOptions {
+        dictionary_path: std::path::PathBuf,
+        rules: Vec<rules::Rule>,
+        raw: bool,
+        chain_rules: bool,
     },
     Mask {
         mask: String,
@@ -306,6 +355,9 @@ pub fn create_source(mode: GeneratorMode) -> Result<Box<dyn PasswordSource>> {
         GeneratorMode::Dictionary { path, dedup } => {
             Ok(Box::new(dictionary::DictionarySource::with_dedup(&path, dedup)?))
         }
+        GeneratorMode::DictionaryWithOptions { path, options } => {
+            Ok(Box::new(dictionary::DictionarySource::with_options(&path, options)?))
+        }
         GeneratorMode::BruteForce {
             charset,
             min_length,
@@ -315,6 +367,17 @@ pub fn create_source(mode: GeneratorMode) -> Result<Box<dyn PasswordSource>> {
             dictionary_path,
             rules,
         } => Ok(Box::new(rules::RuleSource::new(&dictionary_path, rules)?)),
+        GeneratorMode::HybridWithOptions {
+            dictionary_path,
+            rules,
+            raw,
+            chain_rules,
+        } => Ok(Box::new(rules::RuleSource::new_with_options(
+            &dictionary_path,
+            rules,
+            raw,
+            chain_rules,
+        )?)),
         GeneratorMode::Mask { mask } => Ok(Box::new(mask::MaskSource::new(&mask)?)),
     }
 }

@@ -14,8 +14,9 @@ macOS。程序在本地 CPU 上运行，不访问网络，提供字典、暴力�
 - PDF：RC4-40/128、AES-128、AES-256 R5/R6，支持 user 和 owner 密码。
 - Office：Agile AES-128/192/256（Office 2010 及更高版本）。
 - 字典、暴力、Mask 和混合四种攻击模式。
-- 词表使用 mmap，候选按批生成，内存占用保持平稳。
-- 检查点可续跑长时间任务，不重复验证已完成的候选。
+- 词表使用 mmap，候选按批生成，工作队列和检查点窗口有界；去重内存随唯一候选增长。
+- JSON 检查点保存已验证前沿，绑定输入内容和校验选项；续跑可能重试部分候选。
+- 支持原始字节词表、Unicode 暴力字符集、显式规则链和十六进制密码输出。
 - 通过文件魔数识别格式，无法判断时回退到扩展名。
 - 提供 Linux 安装包、Homebrew、Docker 和静态二进制安装脚本。
 
@@ -74,7 +75,7 @@ password-cracking -q -f document.zip dictionary -w passwords.txt
 
 ## 性能
 
-在 Apple M2 Pro（10 核）上使用 release 构建实测：
+历史参考：在 Apple M2 Pro（10 核）上使用 release 构建实测：
 
 | 格式 | 加密方式 | 速度 |
 |------|----------|------|
@@ -88,13 +89,20 @@ password-cracking -q -f document.zip dictionary -w passwords.txt
 Office 对每个候选执行约 10 万次 SHA-512 迭代。破解 Office 文件应优先使用字典
 或混合攻击。加密参数和 CPU 型号都会改变实际速度。
 
+用当前版本复测并保存机器信息、参数、计数和速度：
+
+```bash
+cargo build --release --locked
+python3 scripts/benchmark.py --threads 4 --runs 3 --output benchmark.json
+```
+
 ## 工作原理
 
 ```text
 CLI（clap）
   └── CrackerEngine
         ├── PasswordSource   字典 | 暴力 | Mask | 混合
-        │     └── next_shard(max) / fill_batch(max) ──► 有界 FIFO 通道
+        │     └── take_shard(max) / fill_batch(max) ──► 有界 FIFO 通道
         └── PasswordVerifier ZIP | PDF | Office
               ├── quick_check()          低成本过滤（ZIP ZipCrypto 与 AES）
               ├── verify_batch()         批量 / 4 路并行校验
@@ -121,10 +129,10 @@ Office 直接在 `verify_batch` / `verify_prefix_group` / `verify` 中执行批�
 
 - Office：仅支持 Agile 加密。旧版 CryptoAPI/ECMA-376 文件会被拒绝。
 - 不支持 RAR5 和 7z。
-- PDF：空密码和证书加密不在支持范围内。
+- PDF：不支持证书加密。空密码可以通过 `dictionary --raw` 中的空行尝试。
 - ZIP：不支持分卷和多卷压缩包。
 - 不支持 Windows。
-- 字典检查点假设两次运行之间词表内容未变。
+- 运行期间保持目标和词表不变。续跑会核对 SHA-256 内容指纹；旧四行检查点不再接受。
 
 ## 许可证
 

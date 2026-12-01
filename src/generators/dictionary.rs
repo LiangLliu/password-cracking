@@ -1,151 +1,246 @@
 use super::{CandidateBatch, PasswordSource, WorkShard};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use memchr::memchr;
 use memmap2::Mmap;
+use rustix::fd::{AsRawFd, OwnedFd};
 use std::collections::HashSet;
 use std::fs::{File, read_dir};
-use std::hash::{BuildHasherDefault, Hasher};
-use std::io::{BufRead, BufReader, Stdin};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
-/// Files above this byte threshold sample the prefix for progress estimation
-/// instead of scanning the entire wordlist synchronously at startup.
 const EXACT_COUNT_LIMIT: u64 = 128 * 1024 * 1024;
 const SAMPLE_BYTES: usize = 4 * 1024 * 1024;
 
-#[derive(Default)]
-struct IdentityHasher(u64);
-
-impl Hasher for IdentityHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0 << 8) | u64::from(b);
-        }
-    }
-
-    fn write_u64(&mut self, i: u64) {
-        self.0 = i;
-    }
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DictionaryOptions {
+    pub dedup: bool,
+    /// Preserve spaces, comment-like words and empty lines; remove only line endings.
+    pub raw: bool,
 }
 
-type U64HashSet = HashSet<u64, BuildHasherDefault<IdentityHasher>>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WordRead {
+    Word,
+    Pending,
+    Exhausted,
+    Cancelled,
+}
 
-/// Streaming dictionary source backed by memory-mapped files (or stdin via `-`).
-///
-/// Unlike loading every line into memory, this keeps only file mappings (paged
-/// in on demand by the OS) and a byte cursor. Memory usage stays flat for
-/// arbitrarily large wordlists.
-///
-/// Duplicate elimination is optional (`dedup`): the default is off, because
-/// exact dedup requires remembering every candidate and would defeat the
-/// streaming goal. With `dedup` enabled only 64-bit hashes are retained.
 pub struct DictionarySource {
     backend: DictBackend,
-    dedup: bool,
-    seen: U64HashSet,
+    options: DictionaryOptions,
+    seen: HashSet<Vec<u8>>,
     config_sig: String,
+    input_root: Option<PathBuf>,
+    stop: Arc<AtomicBool>,
 }
 
 enum DictBackend {
     Mapped {
         files: Vec<MappedFile>,
         file_index: usize,
-        /// Byte offset of the next unread line in `files[file_index]`.
         offset: usize,
-        /// Estimated number of candidates (`None` when deferred on huge files).
         total: Option<u64>,
         total_bytes: u64,
     },
-    Stdin {
-        reader: BufReader<Stdin>,
-        line_buf: Vec<u8>,
-        exhausted: bool,
-    },
+    Stdin(InputReader),
 }
 
 struct MappedFile {
-    _path: PathBuf,
+    path: PathBuf,
     mmap: Arc<Mmap>,
+}
+
+struct InputReader {
+    fd: OwnedFd,
+    data: Vec<u8>,
+    start: usize,
+    exhausted: bool,
+}
+
+impl InputReader {
+    fn new() -> Result<Self> {
+        // The owned duplicate keeps the descriptor alive throughout select/read.
+        let fd = rustix::io::fcntl_dupfd_cloexec(std::io::stdin(), 0)
+            .context("Cannot open standard input")?;
+        Ok(Self {
+            fd,
+            data: Vec::with_capacity(8192),
+            start: 0,
+            exhausted: false,
+        })
+    }
+
+    fn ready(&self, wait: bool) -> Result<bool> {
+        // select also supports macOS terminals and /dev/null, unlike poll.
+        let nfds = self
+            .fd
+            .as_raw_fd()
+            .checked_add(1)
+            .context("Invalid stdin descriptor")?;
+        let mut fds = vec![
+            rustix::event::FdSetElement::default();
+            rustix::event::fd_set_num_elements(1, nfds)
+        ];
+        rustix::event::fd_set_insert(&mut fds, self.fd.as_raw_fd());
+        let timeout = rustix::event::Timespec {
+            tv_sec: 0,
+            tv_nsec: if wait { 50_000_000 } else { 0 },
+        };
+        // SAFETY: the set contains only self.fd, held open by OwnedFd. Storage is
+        // sized with fd_set_num_elements, and no descriptor is closed during the call.
+        let result =
+            unsafe { rustix::event::select(nfds, Some(&mut fds), None, None, Some(&timeout)) };
+        match result {
+            Ok(n) => Ok(n > 0),
+            Err(rustix::io::Errno::INTR) => Ok(false),
+            Err(error) => Err(error).context("Cannot wait for standard input"),
+        }
+    }
+
+    fn next_word(
+        &mut self,
+        out: &mut Vec<u8>,
+        raw: bool,
+        wait: bool,
+        stop: &AtomicBool,
+    ) -> Result<WordRead> {
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return Ok(WordRead::Cancelled);
+            }
+            let rest = &self.data[self.start..];
+            if let Some(end) = memchr(b'\n', rest) {
+                let line = candidate_line(&rest[..end], raw, true);
+                if let Some(line) = line {
+                    out.extend_from_slice(line);
+                }
+                self.start += end + 1;
+                if line.is_some() {
+                    return Ok(WordRead::Word);
+                }
+                continue;
+            }
+            if self.exhausted {
+                if !rest.is_empty() {
+                    let line = candidate_line(rest, raw, false);
+                    if let Some(line) = line {
+                        out.extend_from_slice(line);
+                    }
+                    self.start = self.data.len();
+                    if line.is_some() {
+                        return Ok(WordRead::Word);
+                    }
+                }
+                return Ok(WordRead::Exhausted);
+            }
+            if !self.ready(wait)? {
+                if wait {
+                    continue;
+                }
+                return Ok(WordRead::Pending);
+            }
+            if self.start > 0 {
+                self.data.drain(..self.start);
+                self.start = 0;
+            }
+            let mut chunk = [0u8; 8192];
+            match rustix::io::read(&self.fd, &mut chunk) {
+                Ok(0) => self.exhausted = true,
+                Ok(n) => {
+                    ensure!(
+                        self.data.len().saturating_add(n) <= u32::MAX as usize,
+                        "Stdin password exceeds the 4 GiB byte limit"
+                    );
+                    self.data.extend_from_slice(&chunk[..n]);
+                }
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(error) => return Err(error).context("Failed to read standard input"),
+            }
+        }
+    }
+}
+
+fn candidate_line(line: &[u8], raw: bool, terminated: bool) -> Option<&[u8]> {
+    if raw {
+        Some(if terminated {
+            line.strip_suffix(b"\r").unwrap_or(line)
+        } else {
+            line
+        })
+    } else {
+        let line = line.trim_ascii();
+        (!line.is_empty() && !line.starts_with(b"#")).then_some(line)
+    }
 }
 
 impl DictionarySource {
     pub fn new(path: &Path) -> Result<Self> {
-        Self::with_dedup(path, false)
+        Self::with_options(path, DictionaryOptions::default())
     }
-
     pub fn with_dedup(path: &Path, dedup: bool) -> Result<Self> {
+        Self::with_options(path, DictionaryOptions { dedup, raw: false })
+    }
+    pub fn with_options(path: &Path, options: DictionaryOptions) -> Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
         if path == Path::new("-") {
             return Ok(Self {
-                backend: DictBackend::Stdin {
-                    reader: BufReader::new(std::io::stdin()),
-                    line_buf: Vec::with_capacity(256),
-                    exhausted: false,
-                },
-                dedup,
-                seen: U64HashSet::default(),
-                config_sig: "dict:stdin".to_string(),
+                backend: DictBackend::Stdin(InputReader::new()?),
+                options,
+                seen: HashSet::new(),
+                config_sig: format!("dict:stdin:raw={}:dedup={}", options.raw, options.dedup),
+                input_root: None,
+                stop,
             });
         }
-
         let mut paths = Vec::new();
-        if path.is_file() {
+        let input_root = if path.is_file() {
             paths.push(path.to_path_buf());
+            None
         } else if path.is_dir() {
             collect_txt_files(path, &mut paths)?;
-            // Deterministic order keeps checkpoints stable across runs.
             paths.sort();
+            Some(path.canonicalize()?)
         } else {
             bail!("Not a file or directory: {}", path.display());
-        }
-
-        if paths.is_empty() {
-            bail!("No .txt files found in {}", path.display());
-        }
-
+        };
+        ensure!(!paths.is_empty(), "No .txt files found in {}", path.display());
         let mut files = Vec::with_capacity(paths.len());
         let mut total_bytes = 0u64;
-        let mut sig = String::from("dict:");
-        use std::fmt::Write;
-
-        for p in &paths {
-            let file = File::open(p).with_context(|| format!("Cannot read {}", p.display()))?;
-            let meta_len = file.metadata().map(|m| m.len()).unwrap_or(0);
-            total_bytes = total_bytes.saturating_add(meta_len);
-            let canonical = p.canonicalize().unwrap_or_else(|_| p.clone());
-            let _ = write!(sig, "{}#{};", canonical.display(), meta_len);
-
-            // SAFETY: wordlists are treated as immutable while cracking. If a
-            // file is modified concurrently, results are undefined (documented).
+        let mut sig = format!("dict:raw={}:dedup={};", options.raw, options.dedup);
+        for path in paths {
+            let file =
+                File::open(&path).with_context(|| format!("Cannot read {}", path.display()))?;
+            let len = file.metadata()?.len();
+            let canonical = path.canonicalize()?;
+            total_bytes = total_bytes.saturating_add(len);
+            sig.push_str(&format!(
+                "{}#{len};",
+                crate::utils::hex_bytes(canonical.as_os_str().as_encoded_bytes())
+            ));
+            // SAFETY: callers must keep mapped wordlists immutable during a run.
+            // Checkpoints additionally hash their contents before saving/restoring.
             let mmap = unsafe { Mmap::map(&file) }
-                .with_context(|| format!("Cannot mmap {}", p.display()))?;
+                .with_context(|| format!("Cannot mmap {}", path.display()))?;
             files.push(MappedFile {
-                _path: p.clone(),
+                path: canonical,
                 mmap: Arc::new(mmap),
             });
         }
-
-        if total_bytes == 0 {
-            bail!("No passwords found in {}", path.display());
-        }
-
+        ensure!(total_bytes > 0, "No passwords found in {}", path.display());
         let total = if total_bytes <= EXACT_COUNT_LIMIT {
-            let mut exact = 0u64;
-            for f in &files {
-                exact = exact.saturating_add(count_lines(&f.mmap));
-            }
-            if exact == 0 {
-                bail!("No passwords found in {}", path.display());
-            }
+            let exact = files
+                .iter()
+                .map(|f| count_lines(&f.mmap, options.raw))
+                .sum::<u64>();
+            ensure!(exact > 0, "No passwords found in {}", path.display());
             Some(exact)
         } else {
-            estimate_lines_sampled(&files, total_bytes)
+            estimate_lines_sampled(&files, total_bytes, options.raw)
         };
-
         Ok(Self {
             backend: DictBackend::Mapped {
                 files,
@@ -154,72 +249,49 @@ impl DictionarySource {
                 total,
                 total_bytes,
             },
-            dedup,
-            seen: U64HashSet::default(),
+            options,
+            seen: HashSet::new(),
             config_sig: sig,
+            input_root,
+            stop,
         })
     }
 
-    /// Reads the next filtered candidate line into `out`, returning `false` on EOF.
-    pub(crate) fn next_word_into(&mut self, out: &mut Vec<u8>) -> bool {
+    pub(crate) fn next_word_into(&mut self, out: &mut Vec<u8>, wait: bool) -> Result<WordRead> {
         out.clear();
+        if self.stop.load(Ordering::Acquire) {
+            return Ok(WordRead::Cancelled);
+        }
         match &mut self.backend {
             DictBackend::Mapped {
                 files,
                 file_index,
                 offset,
                 ..
-            } => loop {
-                if *file_index >= files.len() {
-                    return false;
+            } => {
+                if let Some(line) =
+                    Self::next_mapped_line(files, file_index, offset, self.options, &mut self.seen)
+                {
+                    ensure!(
+                        line.len() <= u32::MAX as usize,
+                        "Dictionary password exceeds the 4 GiB byte limit"
+                    );
+                    out.extend_from_slice(line);
+                    Ok(WordRead::Word)
+                } else {
+                    Ok(WordRead::Exhausted)
                 }
-                let data = &files[*file_index].mmap;
-                if *offset >= data.len() {
-                    *file_index += 1;
-                    *offset = 0;
+            }
+            DictBackend::Stdin(reader) => loop {
+                let result = reader.next_word(out, self.options.raw, wait, &self.stop)?;
+                if matches!(result, WordRead::Word)
+                    && self.options.dedup
+                    && !self.seen.insert(out.clone())
+                {
+                    out.clear();
                     continue;
                 }
-
-                let rest = &data[*offset..];
-                let line_end = memchr(b'\n', rest).unwrap_or(rest.len());
-                let line = rest[..line_end].trim_ascii();
-                *offset += line_end + usize::from(line_end < rest.len());
-
-                if line.is_empty() || line.starts_with(b"#") {
-                    continue;
-                }
-                if self.dedup && !self.seen.insert(fnv1a(line)) {
-                    continue;
-                }
-                out.extend_from_slice(line);
-                return true;
-            },
-            DictBackend::Stdin {
-                reader,
-                line_buf,
-                exhausted,
-            } => loop {
-                if *exhausted {
-                    return false;
-                }
-                line_buf.clear();
-                match reader.read_until(b'\n', line_buf) {
-                    Ok(0) | Err(_) => {
-                        *exhausted = true;
-                        return false;
-                    }
-                    Ok(_) => {
-                        let line = line_buf.trim_ascii();
-                        if line.is_empty() || line.starts_with(b"#") {
-                            continue;
-                        }
-                        if self.dedup && !self.seen.insert(fnv1a(line)) {
-                            continue;
-                        }
-                        out.extend_from_slice(line);
-                        return true;
-                    }
-                }
+                return Ok(result);
             },
         }
     }
@@ -228,8 +300,8 @@ impl DictionarySource {
         files: &'a [MappedFile],
         file_index: &mut usize,
         offset: &mut usize,
-        dedup: bool,
-        seen: &mut U64HashSet,
+        options: DictionaryOptions,
+        seen: &mut HashSet<Vec<u8>>,
     ) -> Option<&'a [u8]> {
         loop {
             if *file_index >= files.len() {
@@ -241,57 +313,52 @@ impl DictionarySource {
                 *offset = 0;
                 continue;
             }
-
             let rest = &data[*offset..];
-            let line_end = memchr(b'\n', rest).unwrap_or(rest.len());
-            let line = rest[..line_end].trim_ascii();
-            *offset += line_end + usize::from(line_end < rest.len());
-
-            if line.is_empty() || line.starts_with(b"#") {
-                continue;
+            let end = memchr(b'\n', rest).unwrap_or(rest.len());
+            let terminated = end < rest.len();
+            let line = candidate_line(&rest[..end], options.raw, terminated);
+            *offset += end + usize::from(terminated);
+            if let Some(line) = line {
+                if options.dedup && !seen.insert(line.to_vec()) {
+                    continue;
+                }
+                return Some(line);
             }
-            if dedup && !seen.insert(fnv1a(line)) {
-                continue;
-            }
-            return Some(line);
         }
     }
 }
 
 fn collect_txt_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    let mut visited_dirs = HashSet::new();
+    let mut visited = HashSet::new();
     let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let canon = d.canonicalize().unwrap_or_else(|_| d.clone());
-        if !visited_dirs.insert(canon) {
+    while let Some(dir) = stack.pop() {
+        if !visited.insert(dir.canonicalize()?) {
             continue;
         }
-        for entry in read_dir(&d)? {
-            let p = entry?.path();
-            if p.is_dir() {
-                stack.push(p);
-            } else if p
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("txt"))
+        for entry in read_dir(dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.is_file()
+                && path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("txt"))
             {
-                out.push(p);
+                out.push(path);
             }
         }
     }
     Ok(())
 }
 
-/// Count candidate lines, mirroring the filtering done by `next_word_into`
-/// (skip blank lines and `#` comments).
-fn count_lines(data: &[u8]) -> u64 {
-    let mut count = 0u64;
-    let mut start = 0usize;
+fn count_lines(data: &[u8], raw: bool) -> u64 {
+    let mut count = 0;
+    let mut start = 0;
     while start < data.len() {
         let rest = &data[start..];
         let end = memchr(b'\n', rest).unwrap_or(rest.len());
-        let line = rest[..end].trim_ascii();
-        if !line.is_empty() && !line.starts_with(b"#") {
+        if candidate_line(&rest[..end], raw, end < rest.len()).is_some() {
             count += 1;
         }
         start += end + usize::from(end < rest.len());
@@ -299,52 +366,35 @@ fn count_lines(data: &[u8]) -> u64 {
     count
 }
 
-fn estimate_lines_sampled(files: &[MappedFile], total_bytes: u64) -> Option<u64> {
-    let mut sampled_bytes = 0usize;
-    let mut sampled_lines = 0u64;
-    for f in files {
-        let data = &f.mmap;
-        if data.is_empty() {
-            continue;
-        }
-        let budget = SAMPLE_BYTES.saturating_sub(sampled_bytes);
+fn estimate_lines_sampled(files: &[MappedFile], total_bytes: u64, raw: bool) -> Option<u64> {
+    let mut bytes = 0usize;
+    let mut lines = 0u64;
+    for file in files {
+        let data = &file.mmap;
+        let budget = SAMPLE_BYTES.saturating_sub(bytes);
         if budget == 0 {
             break;
         }
         let limit = data.len().min(budget);
-        let slice_end = if limit < data.len() {
-            memchr(b'\n', &data[limit..])
-                .map(|p| limit + p + 1)
-                .unwrap_or(data.len())
+        let end = if limit < data.len() {
+            memchr(b'\n', &data[limit..]).map_or(data.len(), |n| limit + n + 1)
         } else {
             data.len()
         };
-        sampled_lines = sampled_lines.saturating_add(count_lines(&data[..slice_end]));
-        sampled_bytes = sampled_bytes.saturating_add(slice_end);
+        lines = lines.saturating_add(count_lines(&data[..end], raw));
+        bytes = bytes.saturating_add(end);
     }
-    if sampled_bytes == 0 || sampled_lines == 0 {
+    if bytes == 0 || lines == 0 {
         return None;
     }
-    let est = (u128::from(total_bytes) * u128::from(sampled_lines)) / (sampled_bytes as u128);
-    u64::try_from(est.max(1)).ok()
-}
-
-/// FNV-1a 64-bit hash, used only for optional duplicate suppression.
-#[inline]
-fn fnv1a(data: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for &b in data {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x100_0000_01b3);
-    }
-    hash
+    u64::try_from((u128::from(total_bytes) * u128::from(lines) / (bytes as u128)).max(1)).ok()
 }
 
 impl PasswordSource for DictionarySource {
-    fn fill_batch(&mut self, batch: &mut CandidateBatch, max: usize) -> bool {
+    fn fill_batch(&mut self, batch: &mut CandidateBatch, max: usize) -> Result<bool> {
         batch.clear();
-        if max == 0 {
-            return false;
+        if max == 0 || self.stop.load(Ordering::Acquire) {
+            return Ok(false);
         }
         match &mut self.backend {
             DictBackend::Mapped {
@@ -353,41 +403,54 @@ impl PasswordSource for DictionarySource {
                 offset,
                 ..
             } => {
-                while batch.len() < max {
-                    match Self::next_mapped_line(
+                while batch.len() < max && !self.stop.load(Ordering::Acquire) {
+                    let previous = (*file_index, *offset);
+                    let Some(line) = Self::next_mapped_line(
                         files,
                         file_index,
                         offset,
-                        self.dedup,
+                        self.options,
                         &mut self.seen,
-                    ) {
-                        Some(line) => {
-                            if !batch.push(line) {
-                                break;
-                            }
+                    ) else {
+                        return Ok(false);
+                    };
+                    ensure!(
+                        line.len() <= u32::MAX as usize,
+                        "Dictionary password exceeds the 4 GiB byte limit"
+                    );
+                    if !batch.push(line) {
+                        if self.options.dedup {
+                            self.seen.remove(line);
                         }
-                        None => break,
+                        *file_index = previous.0;
+                        *offset = previous.1;
+                        return Ok(true);
                     }
                 }
-                !batch.is_empty()
+                Ok(true)
             }
-            DictBackend::Stdin { .. } => {
-                let mut tmp = Vec::with_capacity(128);
-                while batch.len() < max && self.next_word_into(&mut tmp) {
-                    if !batch.push(&tmp) {
-                        break;
+            DictBackend::Stdin(_) => {
+                let mut word = Vec::with_capacity(128);
+                while batch.len() < max {
+                    match self.next_word_into(&mut word, batch.is_empty())? {
+                        WordRead::Word => {
+                            ensure!(
+                                batch.push(&word),
+                                "Stdin candidate batch exceeds the 4 GiB byte limit"
+                            );
+                        }
+                        WordRead::Pending => return Ok(true),
+                        WordRead::Exhausted | WordRead::Cancelled => return Ok(false),
                     }
                 }
-                !batch.is_empty()
+                Ok(true)
             }
         }
     }
 
-    fn take_shard(&mut self, max: usize) -> Option<WorkShard> {
-        // Keep small batches exact for slow verifiers (Office/PDF-R6/AES);
-        // switch to zero-copy byte-range shards once adaptive batch size grows.
-        if self.dedup || max <= 256 {
-            return None;
+    fn take_shard(&mut self, max: usize) -> Result<Option<WorkShard>> {
+        if self.options.dedup || max <= 256 || self.stop.load(Ordering::Acquire) {
+            return Ok(None);
         }
         let DictBackend::Mapped {
             files,
@@ -396,84 +459,86 @@ impl PasswordSource for DictionarySource {
             ..
         } = &mut self.backend
         else {
-            return None;
+            return Ok(None);
         };
-
         while *file_index < files.len() && *offset >= files[*file_index].mmap.len() {
             *file_index += 1;
             *offset = 0;
         }
         if *file_index >= files.len() {
-            return None;
+            return Ok(None);
         }
-
         let mmap = Arc::clone(&files[*file_index].mmap);
         let start = *offset;
-        let target_bytes = (max.saturating_mul(12)).min(4 * 1024 * 1024);
-        let approx_end = start.saturating_add(target_bytes);
-        let end = if approx_end >= mmap.len() {
+        let approx = start.saturating_add(max.saturating_mul(12).min(4 * 1024 * 1024));
+        let end = if approx >= mmap.len() {
             mmap.len()
         } else {
-            memchr(b'\n', &mmap[approx_end..])
-                .map(|p| approx_end + p + 1)
-                .unwrap_or(mmap.len())
+            memchr(b'\n', &mmap[approx..]).map_or(mmap.len(), |n| approx + n + 1)
         };
-
         *offset = end;
-        if *offset >= mmap.len() {
+        if end >= mmap.len() {
             *file_index += 1;
             *offset = 0;
         }
-
-        Some(WorkShard::DictSlice { mmap, start, end })
+        Ok(Some(WorkShard::DictSlice {
+            mmap,
+            start,
+            end,
+            raw: self.options.raw,
+        }))
     }
 
     fn estimated_total(&self) -> Option<u64> {
         match &self.backend {
             DictBackend::Mapped { total, .. } => *total,
-            DictBackend::Stdin { .. } => None,
+            DictBackend::Stdin(_) => None,
         }
     }
-
     fn remaining_estimate(&self) -> Option<u64> {
+        let DictBackend::Mapped {
+            files,
+            file_index,
+            offset,
+            total,
+            total_bytes,
+        } = &self.backend
+        else {
+            return None;
+        };
+        let total = (*total)?;
+        if *file_index >= files.len() {
+            return Some(0);
+        }
+        let bytes = files[*file_index].mmap.len().saturating_sub(*offset) as u64
+            + files[*file_index + 1..]
+                .iter()
+                .map(|f| f.mmap.len() as u64)
+                .sum::<u64>();
+        Some(
+            u64::try_from(u128::from(total) * u128::from(bytes) / u128::from(*total_bytes))
+                .unwrap_or(total),
+        )
+    }
+    fn checkpoint(&self) -> Option<String> {
         match &self.backend {
             DictBackend::Mapped {
                 files,
                 file_index,
                 offset,
-                total,
-                total_bytes,
+                ..
             } => {
-                let total = (*total)?;
-                if *file_index == 0 && *offset == 0 {
-                    return Some(total);
+                let mut index = *file_index;
+                let mut offset = *offset;
+                while index < files.len() && offset >= files[index].mmap.len() {
+                    index += 1;
+                    offset = 0;
                 }
-                if *file_index >= files.len() {
-                    return Some(0);
-                }
-                let mut rem_bytes = files[*file_index].mmap.len().saturating_sub(*offset) as u64;
-                for f in &files[*file_index + 1..] {
-                    rem_bytes = rem_bytes.saturating_add(f.mmap.len() as u64);
-                }
-                if *total_bytes == 0 {
-                    return Some(0);
-                }
-                let est = (u128::from(total) * u128::from(rem_bytes)) / u128::from(*total_bytes);
-                Some(u64::try_from(est).unwrap_or(total))
+                Some(format!("{index}:{offset}"))
             }
-            DictBackend::Stdin { .. } => None,
+            DictBackend::Stdin(_) => None,
         }
     }
-
-    fn checkpoint(&self) -> Option<String> {
-        match &self.backend {
-            DictBackend::Mapped {
-                file_index, offset, ..
-            } => Some(format!("{file_index}:{offset}")),
-            DictBackend::Stdin { .. } => None,
-        }
-    }
-
     fn restore(&mut self, checkpoint: &str) -> Result<()> {
         let DictBackend::Mapped {
             files,
@@ -487,28 +552,42 @@ impl PasswordSource for DictionarySource {
         let (idx, off) = checkpoint
             .split_once(':')
             .context("Invalid dictionary checkpoint")?;
-        let parsed_idx: usize = idx.parse()?;
-        let parsed_off: usize = off.parse()?;
-        if parsed_idx > files.len() {
-            bail!("Checkpoint file index out of range");
+        let idx: usize = idx.parse()?;
+        let off: usize = off.parse()?;
+        ensure!(idx <= files.len(), "Checkpoint file index out of range");
+        if idx == files.len() {
+            ensure!(off == 0, "Invalid exhausted dictionary offset");
+        } else {
+            let data = &files[idx].mmap;
+            ensure!(off <= data.len(), "Checkpoint offset out of range");
+            ensure!(
+                off == 0 || off == data.len() || data[off - 1] == b'\n',
+                "Checkpoint offset is not a line boundary"
+            );
         }
-        if parsed_idx < files.len() && parsed_off > files[parsed_idx].mmap.len() {
-            bail!("Checkpoint offset out of range");
-        }
-        *file_index = parsed_idx;
-        *offset = parsed_off;
-        // Dedup state cannot be reconstructed; duplicates may be retried
-        // after a resume when dedup is enabled. Harmless, only extra work.
+        *file_index = idx;
+        *offset = off;
         self.seen.clear();
         Ok(())
     }
-
     fn config_signature(&self) -> String {
         self.config_sig.clone()
     }
-
     fn name(&self) -> &str {
         "dictionary"
+    }
+    fn input_paths(&self) -> Vec<PathBuf> {
+        let DictBackend::Mapped { files, .. } = &self.backend else {
+            return Vec::new();
+        };
+        let mut paths = files.iter().map(|f| f.path.clone()).collect::<Vec<_>>();
+        if let Some(root) = &self.input_root {
+            paths.push(root.clone());
+        }
+        paths
+    }
+    fn set_cancellation(&mut self, stop: Arc<AtomicBool>) {
+        self.stop = stop;
     }
 }
 
@@ -516,94 +595,67 @@ pub(super) fn execute_shard(
     mmap: &[u8],
     start: usize,
     end: usize,
-    verifier: &dyn crate::formats::PasswordVerifier,
-    stop: &std::sync::atomic::AtomicBool,
-    global_attempts: &std::sync::atomic::AtomicU64,
-    local_batch: &mut CandidateBatch,
-) -> Option<Vec<u8>> {
-    use super::add_and_maybe_flush;
-    use std::sync::atomic::Ordering;
-
+    raw: bool,
+    context: &super::ShardContext<'_>,
+    batch: &mut CandidateBatch,
+) -> Result<Option<Vec<u8>>> {
+    let (verifier, stop, global_attempts) = (context.verifier, context.stop, context.attempts);
+    ensure!(start <= end && end <= mmap.len(), "Invalid dictionary shard range");
+    ensure!(
+        start == 0 || mmap[start - 1] == b'\n',
+        "Dictionary shard does not begin on a line boundary"
+    );
+    ensure!(
+        end == mmap.len() || end == 0 || mmap[end - 1] == b'\n',
+        "Dictionary shard does not end on a line boundary"
+    );
     let mut pos = start;
-    let data = &mmap[..end.min(mmap.len())];
-    let mut pending_attempts = 0u64;
-    local_batch.clear();
-
-    while pos < data.len() && !stop.load(Ordering::Relaxed) {
+    let data = &mmap[..end];
+    batch.clear();
+    while pos < end && !stop.load(Ordering::Relaxed) {
         let rest = &data[pos..];
-        let line_end = memchr(b'\n', rest).unwrap_or(rest.len());
-        let line = rest[..line_end].trim_ascii();
-        pos += line_end + usize::from(line_end < rest.len());
-
-        if line.is_empty() || line.starts_with(b"#") {
+        let n = memchr(b'\n', rest).unwrap_or(rest.len());
+        let line = candidate_line(&rest[..n], raw, n < rest.len());
+        pos += n + usize::from(n < rest.len());
+        let Some(line) = line else {
             continue;
-        }
-
-        if !local_batch.push(line) {
-            if let Some(hit) = verify_and_clear_batch(
-                local_batch,
-                verifier,
-                stop,
-                &mut pending_attempts,
-                global_attempts,
-            ) {
-                return Some(hit);
+        };
+        if !batch.push(line) {
+            if let Some(hit) = verify_and_clear_batch(batch, verifier, stop, global_attempts)? {
+                return Ok(Some(hit));
             }
-            let _ = local_batch.push(line);
+            ensure!(batch.push(line), "Dictionary password exceeds the 4 GiB byte limit");
         }
-
-        if local_batch.len() >= 4096
-            && let Some(hit) = verify_and_clear_batch(
-                local_batch,
-                verifier,
-                stop,
-                &mut pending_attempts,
-                global_attempts,
-            )
+        if batch.len() >= 4096
+            && let Some(hit) = verify_and_clear_batch(batch, verifier, stop, global_attempts)?
         {
-            return Some(hit);
+            return Ok(Some(hit));
         }
     }
-
     if !stop.load(Ordering::Relaxed)
-        && let Some(hit) = verify_and_clear_batch(
-            local_batch,
-            verifier,
-            stop,
-            &mut pending_attempts,
-            global_attempts,
-        )
+        && let Some(hit) = verify_and_clear_batch(batch, verifier, stop, global_attempts)?
     {
-        return Some(hit);
+        return Ok(Some(hit));
     }
-    local_batch.clear();
-
-    add_and_maybe_flush(&mut pending_attempts, 0, global_attempts, true);
-    None
+    batch.clear();
+    Ok(None)
 }
 
 fn verify_and_clear_batch(
-    local_batch: &mut CandidateBatch,
+    batch: &mut CandidateBatch,
     verifier: &dyn crate::formats::PasswordVerifier,
-    stop: &std::sync::atomic::AtomicBool,
-    pending_attempts: &mut u64,
-    global_attempts: &std::sync::atomic::AtomicU64,
-) -> Option<Vec<u8>> {
-    use super::add_and_maybe_flush;
-
-    if local_batch.is_empty() {
-        return None;
+    stop: &AtomicBool,
+    attempts: &std::sync::atomic::AtomicU64,
+) -> Result<Option<Vec<u8>>> {
+    if batch.is_empty() {
+        return Ok(None);
     }
-    let res = verifier.verify_batch(local_batch, stop);
-    add_and_maybe_flush(pending_attempts, res.attempts, global_attempts, false);
-    let matched = res
-        .matched
-        .map(|idx| local_batch.get(idx).unwrap().to_vec());
-    local_batch.clear();
-    if matched.is_some() {
-        add_and_maybe_flush(pending_attempts, 0, global_attempts, true);
-    }
-    matched
+    let result = verifier.verify_batch(batch, stop)?;
+    crate::formats::validate_check_result(result, batch.len(), stop)?;
+    attempts.fetch_add(result.attempts, Ordering::Relaxed);
+    let matched = result.matched.map(|idx| batch.get(idx).unwrap().to_vec());
+    batch.clear();
+    Ok(matched)
 }
 
 #[cfg(test)]
@@ -621,8 +673,12 @@ mod tests {
     fn collect(src: &mut DictionarySource) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         let mut batch = CandidateBatch::new();
-        while src.fill_batch(&mut batch, 1024) {
+        loop {
+            let more = src.fill_batch(&mut batch, 1024).unwrap();
             out.extend(batch.iter().map(|b| b.to_vec()));
+            if !more {
+                break;
+            }
         }
         out
     }
@@ -695,8 +751,11 @@ mod tests {
         let f = temp_wordlist(&data);
         let mut src = DictionarySource::new(f.path()).unwrap();
         let mut collected = Vec::new();
-        while let Some(shard) = src.take_shard(512) {
-            if let WorkShard::DictSlice { mmap, start, end } = shard {
+        while let Some(shard) = src.take_shard(512).unwrap() {
+            if let WorkShard::DictSlice {
+                mmap, start, end, ..
+            } = shard
+            {
                 let mut pos = start;
                 while pos < end {
                     let rest = &mmap[pos..end];

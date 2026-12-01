@@ -14,8 +14,11 @@ brute-force, mask and hybrid attacks.
 - PDF: RC4-40/128, AES-128, AES-256 R5/R6, user and owner passwords.
 - Office: Agile AES-128/192/256 (Office 2010 and later).
 - Dictionary, brute-force, mask and hybrid attack modes.
-- Memory-mapped wordlists and batched generation keep memory flat.
-- Checkpoints resume long runs without repeating verified work.
+- Memory-mapped wordlists and bounded work/checkpoint windows avoid whole-list copies.
+  Optional deduplication uses memory proportional to unique candidate bytes.
+- Versioned JSON checkpoints bind the verified frontier to input contents and verification options.
+  Resuming may retry candidates after that frontier.
+- Raw wordlists, Unicode brute-force alphabets, explicit rule chains and hexadecimal password output.
 - Format detection reads magic bytes and falls back to file extensions.
 - Linux packages, Homebrew, Docker and a static binary installer.
 
@@ -76,7 +79,7 @@ and checkpoint rule.
 
 ## Performance
 
-Measured on an Apple M2 Pro (10 cores) with a release build:
+Historical reference, measured on an Apple M2 Pro (10 cores) with a release build:
 
 | Format | Encryption | Speed |
 |--------|------------|-------|
@@ -91,13 +94,20 @@ Office spends about 100,000 SHA-512 iterations on each candidate. Start with a
 dictionary or hybrid attack for Office files. Encryption settings and CPU
 generation change these numbers.
 
+Measure the current version and record host details, parameters, counts and speeds:
+
+```bash
+cargo build --release --locked
+python3 scripts/benchmark.py --threads 4 --runs 3 --output benchmark.json
+```
+
 ## How it works
 
 ```text
 CLI (clap)
   └── CrackerEngine
         ├── PasswordSource   dictionary | brute-force | mask | hybrid
-        │     └── next_shard(max) / fill_batch(max) ──► bounded FIFO channel
+        │     └── take_shard(max) / fill_batch(max) ──► bounded FIFO channel
         └── PasswordVerifier ZIP | PDF | Office
               ├── quick_check()          cheap filter (ZIP ZipCrypto & AES)
               ├── verify_batch()         batch / 4-way SIMD verification
@@ -128,10 +138,12 @@ verification directly in `verify_batch` / `verify_prefix_group` / `verify`.
 - Office: Agile encryption only. The program rejects legacy CryptoAPI/ECMA-376
   files.
 - RAR5 and 7z are not supported.
-- PDF: empty passwords and certificate encryption are out of scope.
+- PDF certificate encryption is not supported. Empty passwords can be tried with
+  an empty line in a `dictionary --raw` wordlist.
 - ZIP: split and multi-volume archives are not supported.
 - Windows is not supported.
-- Dictionary checkpoints assume the wordlist did not change between runs.
+- Keep targets and wordlists immutable during a run. Resume verifies SHA-256
+  content fingerprints. Legacy four-line checkpoints are rejected.
 
 ## License
 

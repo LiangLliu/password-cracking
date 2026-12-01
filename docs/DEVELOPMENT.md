@@ -38,11 +38,14 @@ scripts/           release, install, manifest and APT helpers
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --all-targets --all-features -- -D warnings
+cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test
 cargo audit
 cargo machete
 bash scripts/test-package-manifests.sh
+python3 scripts/test-distribution.py
+actionlint
+cargo +1.89.0 check --locked --all-targets --all-features
 cargo publish --dry-run --allow-dirty
 ```
 
@@ -51,7 +54,7 @@ read-only pass.
 
 ## Architecture
 
-- `PasswordSource` produces candidates via `next_shard` (compact range descriptors
+- `PasswordSource` produces candidates via `take_shard` (compact range descriptors
   for brute-force, mask, and mmap dictionary slices) or `fill_batch` (flat
   contiguous `CandidateBatch` buffer), never materializing the full keyspace.
 - `PasswordVerifier` checks candidates via `quick_check`, `verify`,
@@ -59,8 +62,8 @@ read-only pass.
 - A generator thread sends shards or batches through a bounded FIFO channel to a
   fixed worker pool. FIFO order lets the checkpoint store the start of the
   earliest unfinished item.
-- The engine writes a checkpoint only after an item finishes. The saved value is
-  the verified frontier, not the generator's current position.
+- The engine writes initial, periodic and interruption checkpoints. Only fully
+  verified items advance the frontier; its records are pruned immediately and bounded.
 - Batch size starts at 32, adjusts toward 250 ms of work, and caps at 65,536.
 - `quick_check` filters ZIP ZipCrypto (12-byte header) and WinZip AES (single
   PBKDF2-HMAC-SHA1 block for the 2-byte verification value). PDF and Office use
@@ -90,7 +93,7 @@ read-only pass.
 
 ```rust
 impl PasswordVerifier for MyVerifier {
-    fn verify(&self, password: &[u8]) -> bool { /* final check */ }
+    fn verify(&self, password: &[u8]) -> anyhow::Result<bool> { Ok(false) /* final check */ }
     fn format_name(&self) -> &'static str { "MyFormat" }
     fn encryption_info(&self) -> &str { "..." }
 }
@@ -104,14 +107,21 @@ impl PasswordVerifier for MyVerifier {
 4. Add unit tests for ordering, bounds and checkpoint round-trips.
 5. Add an e2e test.
 
-`checkpoint()` and `restore()` use an opaque string. The engine also stores the
-source name, canonical target path, and `config_signature()`, and refuses a
-mismatched resume.
+`fill_batch()` returns `Result<bool>`; process the final batch even when it returns
+false. `verify()`, `verify_batch()` and `verify_prefix_group()` return `Result` so
+runtime failures are not password mismatches. Blocking sources observe
+`set_cancellation()` and declare protected inputs through `input_paths()`.
+Opaque source cursors are stored in versioned JSON bound to SHA-256 input
+fingerprints, the generator configuration and `VerifyOptions`. Legacy four-line
+files are rejected. `CrackResult.password` is `Option<Vec<u8>>`; `password_utf8()`
+returns valid UTF-8 text when available. `new_with_verifier()` supports injected
+verifiers for testing the scheduler.
 
 ## Tests
 
 Unit tests sit next to the code in `#[cfg(test)] mod tests`. End-to-end tests
-live in `tests/e2e.rs` and use the fixtures in `examples/`.
+live in `tests/e2e.rs` and `tests/regressions.rs`, covering real files, path
+protection, exact bytes, persistent stdin, cancellation and resume.
 
 Every fixture uses the password `92eo` except `test_unicode.docx`, which uses
 `密码92eo`. Owner-only PDFs need `VerifyOptions { try_pdf_owner: true }` or
@@ -188,3 +198,21 @@ available during the transition.
 Use this project only for authorized recovery and testing. Do not commit
 credentials, private keys, tokens or real user data. Report vulnerabilities in
 private instead of opening a public issue with an exploit.
+
+## Dependency updates and benchmarks
+
+Run from the repository root with Python 3.11+, Cargo and uv:
+
+```bash
+uv run --project examples python scripts/update-dependencies.py --sync
+uv run --project examples python scripts/update-dependencies.py --check
+uv run --project examples python scripts/update-dependencies.py --verify-msrv
+cargo build --release --locked
+python3 scripts/benchmark.py --threads 4 --runs 3 --output benchmark.json
+```
+
+The updater queries stable releases, refreshes Rust/Python requirements and lockfiles,
+and checks the minimum Rust version. Benchmarks use fixed search spaces, warm-up
+and repeated measurements, recording counts, parameters, host details and medians.
+Release pushes update the branch and tag atomically. Manual distribution checks out
+the requested tag and skips APT when its signing key is unavailable.

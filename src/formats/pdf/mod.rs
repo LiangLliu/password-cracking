@@ -427,21 +427,21 @@ impl PdfVerifier {
 }
 
 impl PasswordVerifier for PdfVerifier {
-    fn verify(&self, password: &[u8]) -> bool {
-        self.verify_password(password)
+    fn verify(&self, password: &[u8]) -> Result<bool> {
+        Ok(self.verify_password(password))
     }
 
-    fn verify_batch(&self, batch: &CandidateBatch, stop: &AtomicBool) -> BatchCheckResult {
+    fn verify_batch(&self, batch: &CandidateBatch, stop: &AtomicBool) -> Result<BatchCheckResult> {
         if self.enc.version < 5 && !self.try_owner {
             let total = batch.len();
             let mut attempts = 0u64;
             let mut i = 0usize;
             while i + 4 <= total {
                 if stop.load(Ordering::Relaxed) {
-                    return BatchCheckResult {
+                    return Ok(BatchCheckResult {
                         matched: None,
                         attempts,
-                    };
+                    });
                 }
                 let p0 = batch.get(i).unwrap();
                 let p1 = batch.get(i + 1).unwrap();
@@ -449,10 +449,10 @@ impl PasswordVerifier for PdfVerifier {
                 let p3 = batch.get(i + 3).unwrap();
                 let (keys, key_len) = self.derive_key_rc4_4x([p0, p1, p2, p3]);
                 if let Some(lane) = self.verify_user_rc4_4x(&keys, key_len) {
-                    return BatchCheckResult {
+                    return Ok(BatchCheckResult {
                         matched: Some(i + lane),
                         attempts: attempts + lane as u64 + 1,
-                    };
+                    });
                 }
                 attempts += 4;
                 i += 4;
@@ -463,17 +463,17 @@ impl PasswordVerifier for PdfVerifier {
                 }
                 attempts += 1;
                 if self.verify_user_password_rc4(batch.get(i).unwrap()) {
-                    return BatchCheckResult {
+                    return Ok(BatchCheckResult {
                         matched: Some(i),
                         attempts,
-                    };
+                    });
                 }
                 i += 1;
             }
-            return BatchCheckResult {
+            return Ok(BatchCheckResult {
                 matched: None,
                 attempts,
-            };
+            });
         }
 
         if self.enc.version >= 5 && !self.try_owner {
@@ -485,16 +485,16 @@ impl PasswordVerifier for PdfVerifier {
                 }
                 attempts += 1;
                 if self.verify_user_password_aes256_with_work(pw, &mut work) {
-                    return BatchCheckResult {
+                    return Ok(BatchCheckResult {
                         matched: Some(idx),
                         attempts,
-                    };
+                    });
                 }
             }
-            return BatchCheckResult {
+            return Ok(BatchCheckResult {
                 matched: None,
                 attempts,
-            };
+            });
         }
 
         let mut attempts = 0u64;
@@ -504,16 +504,16 @@ impl PasswordVerifier for PdfVerifier {
             }
             attempts += 1;
             if self.verify_password(pw) {
-                return BatchCheckResult {
+                return Ok(BatchCheckResult {
                     matched: Some(idx),
                     attempts,
-                };
+                });
             }
         }
-        BatchCheckResult {
+        Ok(BatchCheckResult {
             matched: None,
             attempts,
-        }
+        })
     }
 
     fn verify_prefix_group(
@@ -521,7 +521,7 @@ impl PasswordVerifier for PdfVerifier {
         prefix: &[u8],
         last_bytes: &[u8],
         stop: &AtomicBool,
-    ) -> BatchCheckResult {
+    ) -> Result<BatchCheckResult> {
         let mut pbuf = PrefixBuf::new(prefix);
 
         if self.enc.version < 5 && !self.try_owner {
@@ -540,10 +540,10 @@ impl PasswordVerifier for PdfVerifier {
             let n = last_bytes.len();
             while i + 4 <= n {
                 if stop.load(Ordering::Relaxed) {
-                    return BatchCheckResult {
+                    return Ok(BatchCheckResult {
                         matched: None,
                         attempts,
-                    };
+                    });
                 }
                 if prefix.len() < 32 {
                     bufs[0][prefix.len()] = last_bytes[i];
@@ -554,10 +554,10 @@ impl PasswordVerifier for PdfVerifier {
                 let (keys, key_len) =
                     self.derive_key_rc4_4x([&bufs[0], &bufs[1], &bufs[2], &bufs[3]]);
                 if let Some(lane) = self.verify_user_rc4_4x(&keys, key_len) {
-                    return BatchCheckResult {
+                    return Ok(BatchCheckResult {
                         matched: Some(i + lane),
                         attempts: attempts + lane as u64 + 1,
-                    };
+                    });
                 }
                 attempts += 4;
                 i += 4;
@@ -569,17 +569,17 @@ impl PasswordVerifier for PdfVerifier {
                 let cand = pbuf.with_last(last_bytes[i]);
                 attempts += 1;
                 if self.verify_user_password_rc4(cand) {
-                    return BatchCheckResult {
+                    return Ok(BatchCheckResult {
                         matched: Some(i),
                         attempts,
-                    };
+                    });
                 }
                 i += 1;
             }
-            return BatchCheckResult {
+            return Ok(BatchCheckResult {
                 matched: None,
                 attempts,
-            };
+            });
         }
 
         if self.enc.version >= 5 && !self.try_owner {
@@ -592,16 +592,16 @@ impl PasswordVerifier for PdfVerifier {
                 let cand = pbuf.with_last(b);
                 attempts += 1;
                 if self.verify_user_password_aes256_with_work(cand, &mut work) {
-                    return BatchCheckResult {
+                    return Ok(BatchCheckResult {
                         matched: Some(idx),
                         attempts,
-                    };
+                    });
                 }
             }
-            return BatchCheckResult {
+            return Ok(BatchCheckResult {
                 matched: None,
                 attempts,
-            };
+            });
         }
 
         let mut attempts = 0u64;
@@ -612,16 +612,16 @@ impl PasswordVerifier for PdfVerifier {
             let cand = pbuf.with_last(b);
             attempts += 1;
             if self.verify_password(cand) {
-                return BatchCheckResult {
+                return Ok(BatchCheckResult {
                     matched: Some(idx),
                     attempts,
-                };
+                });
             }
         }
-        BatchCheckResult {
+        Ok(BatchCheckResult {
             matched: None,
             attempts,
-        }
+        })
     }
 
     fn format_name(&self) -> &'static str {
@@ -630,7 +630,7 @@ impl PasswordVerifier for PdfVerifier {
 
     fn encryption_info(&self) -> &str {
         match (self.enc.version, self.enc.revision) {
-            (1, 2) => "RC4-40bit",
+            (1 | 2, 2) => "RC4-40bit",
             (2, 3) => "RC4-128bit",
             (4, 4) => "AES-128",
             (5, 5) => "AES-256-R5",
@@ -649,7 +649,9 @@ mod tests {
         let verifier = PdfVerifier::new(Path::new("examples/test.pdf"), false).unwrap();
         let stop = AtomicBool::new(false);
 
-        let res = verifier.verify_prefix_group(b"92e", b"abcdoef", &stop);
+        let res = verifier
+            .verify_prefix_group(b"92e", b"abcdoef", &stop)
+            .unwrap();
         assert_eq!(res.matched, Some(4));
         assert_eq!(res.attempts, 5);
 
@@ -657,7 +659,7 @@ mod tests {
         for w in [b"wrong1".as_slice(), b"wrong2", b"wrong3", b"92eo", b"tail"] {
             batch.push(w);
         }
-        let batch_res = verifier.verify_batch(&batch, &stop);
+        let batch_res = verifier.verify_batch(&batch, &stop).unwrap();
         assert_eq!(batch_res.matched, Some(3));
         assert_eq!(batch_res.attempts, 4);
     }

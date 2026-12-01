@@ -6,7 +6,7 @@ pub mod charsets {
     pub const DIGITS: &str = "0123456789";
     pub const LOWERCASE: &str = "abcdefghijklmnopqrstuvwxyz";
     pub const UPPERCASE: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    pub const SPECIAL: &str = "!@#$%^&*()-_=+[]{}|;:'\",.<>/?`~";
+    pub const SPECIAL: &str = "!@#$%^&*()-_=+[]{}|;:'\",.<>/?`~\\ ";
 
     pub fn alphanumeric() -> String {
         format!("{DIGITS}{LOWERCASE}{UPPERCASE}")
@@ -27,6 +27,34 @@ pub fn validate_file(path: &Path) -> Result<()> {
     }
     std::fs::File::open(path).with_context(|| format!("Cannot read: {}", path.display()))?;
     Ok(())
+}
+
+/// Hex encoding for binary passwords and content fingerprints.
+pub fn hex_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 15) as usize] as char);
+    }
+    out
+}
+
+/// Display text without losing binary bytes or emitting terminal controls.
+pub fn display_password(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text
+            .chars()
+            .map(|c| {
+                if c.is_control() {
+                    c.escape_default().to_string()
+                } else {
+                    c.to_string()
+                }
+            })
+            .collect(),
+        Err(_) => format!("hex:{}", hex_bytes(bytes)),
+    }
 }
 
 /// Validates that a wordlist path exists (file or directory).

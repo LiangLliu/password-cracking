@@ -110,10 +110,10 @@ impl MaskSource {
 }
 
 impl PasswordSource for MaskSource {
-    fn fill_batch(&mut self, batch: &mut CandidateBatch, max: usize) -> bool {
+    fn fill_batch(&mut self, batch: &mut CandidateBatch, max: usize) -> Result<bool> {
         batch.clear();
         if self.exhausted || max == 0 {
-            return false;
+            return Ok(false);
         }
         let mut buf = [0u8; 128];
         while batch.len() < max && !self.exhausted {
@@ -131,28 +131,28 @@ impl PasswordSource for MaskSource {
                 self.exhausted = true;
             }
         }
-        !batch.is_empty()
+        Ok(!self.exhausted)
     }
 
-    fn take_shard(&mut self, max: usize) -> Option<WorkShard> {
+    fn take_shard(&mut self, max: usize) -> Result<Option<WorkShard>> {
         if self.exhausted || max == 0 {
-            return None;
+            return Ok(None);
         }
         let start_indices = self.indices;
         let rem = self.remaining_count();
-        let taken = rem.min(max as u64);
+        let taken = rem.min(max.min(65_536) as u64);
         if taken == rem {
             self.exhausted = true;
         } else {
             self.advance_by(taken);
         }
 
-        Some(WorkShard::Mask {
+        Ok(Some(WorkShard::Mask {
             positions: Arc::clone(&self.positions),
             indices: start_indices,
             pos_count: self.pos_count,
             count: taken,
-        })
+        }))
     }
 
     fn estimated_total(&self) -> Option<u64> {
@@ -187,13 +187,11 @@ impl PasswordSource for MaskSource {
 
     fn restore(&mut self, checkpoint: &str) -> Result<()> {
         let (coords, exhausted) = match checkpoint.split_once('|') {
-            Some((c, flag)) => (c, flag == "1"),
+            Some((c, "1")) => (c, true),
+            Some((c, "0")) => (c, false),
+            Some((_, flag)) => bail!("Invalid mask checkpoint exhausted flag: {flag}"),
             None => (checkpoint, false),
         };
-        if exhausted {
-            self.exhausted = true;
-            return Ok(());
-        }
         let parts: Vec<&str> = coords.split(',').collect();
         if parts.len() != self.pos_count {
             bail!("Mask checkpoint has {} positions, expected {}", parts.len(), self.pos_count);
@@ -205,12 +203,20 @@ impl PasswordSource for MaskSource {
             }
             self.indices[i] = idx;
         }
-        self.exhausted = false;
+        self.exhausted = exhausted;
         Ok(())
     }
 
     fn config_signature(&self) -> String {
-        format!("mask:{}", self.mask_pattern)
+        format!(
+            "mask:{};sets:{}",
+            crate::utils::hex_bytes(self.mask_pattern.as_bytes()),
+            self.positions
+                .iter()
+                .map(|p| crate::utils::hex_bytes(p))
+                .collect::<Vec<_>>()
+                .join(",")
+        )
     }
 
     fn name(&self) -> &str {
@@ -226,13 +232,21 @@ pub(super) fn execute_shard(
     verifier: &dyn crate::formats::PasswordVerifier,
     stop: &std::sync::atomic::AtomicBool,
     global_attempts: &std::sync::atomic::AtomicU64,
-) -> Option<Vec<u8>> {
+) -> Result<Option<Vec<u8>>> {
     use super::add_and_maybe_flush;
     use std::sync::atomic::Ordering;
 
-    if pos_count == 0 || count == 0 {
-        return None;
-    }
+    anyhow::ensure!(
+        pos_count > 0 && pos_count <= 128 && positions.len() == pos_count,
+        "Invalid mask shard"
+    );
+    anyhow::ensure!(
+        positions
+            .iter()
+            .zip(&indices[..pos_count])
+            .all(|(p, &i)| !p.is_empty() && usize::from(i) < p.len()),
+        "Mask shard index out of bounds"
+    );
     let mut buf = [0u8; 128];
     for ((dst, charset), &idx) in buf[..pos_count - 1]
         .iter_mut()
@@ -250,32 +264,36 @@ pub(super) fn execute_shard(
         let group_len = count.min(avail) as usize;
         let last_slice = &last_charset[start_last..start_last + group_len];
 
-        let res = verifier.verify_prefix_group(&buf[..pos_count - 1], last_slice, stop);
+        let res = verifier.verify_prefix_group(&buf[..pos_count - 1], last_slice, stop)?;
+        crate::formats::validate_check_result(res, group_len, stop)?;
         add_and_maybe_flush(&mut pending_attempts, res.attempts, global_attempts, false);
         if let Some(matched_idx) = res.matched {
             add_and_maybe_flush(&mut pending_attempts, 0, global_attempts, true);
             buf[pos_count - 1] = last_slice[matched_idx];
-            return Some(buf[..pos_count].to_vec());
+            return Ok(Some(buf[..pos_count].to_vec()));
         }
 
         count -= group_len as u64;
-        if count == 0 {
+        if count == 0 || stop.load(Ordering::Relaxed) {
             break;
         }
         indices[pos_count - 1] = 0;
+        let mut advanced = false;
         for i in (0..pos_count - 1).rev() {
             let next = usize::from(indices[i]) + 1;
             if next < positions[i].len() {
                 indices[i] = next as u16;
                 buf[i] = positions[i][next];
+                advanced = true;
                 break;
             }
             indices[i] = 0;
             buf[i] = positions[i][0];
         }
+        anyhow::ensure!(advanced, "Mask shard extends past its search space");
     }
     add_and_maybe_flush(&mut pending_attempts, 0, global_attempts, true);
-    None
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -305,7 +323,7 @@ mod tests {
     fn iteration_order_and_checkpoint() {
         let mut src = MaskSource::new("?d?l").unwrap();
         let mut batch = CandidateBatch::new();
-        src.fill_batch(&mut batch, 3);
+        src.fill_batch(&mut batch, 3).unwrap();
         assert_eq!(batch.get(0), Some(&b"0a"[..]));
         assert_eq!(batch.get(1), Some(&b"0b"[..]));
         assert_eq!(batch.get(2), Some(&b"0c"[..]));
@@ -316,7 +334,7 @@ mod tests {
         let mut restored = MaskSource::new("?d?l").unwrap();
         restored.restore(&ck).unwrap();
         let mut batch = CandidateBatch::new();
-        restored.fill_batch(&mut batch, 1);
+        restored.fill_batch(&mut batch, 1).unwrap();
         assert_eq!(batch.get(0), Some(&b"0d"[..]));
     }
 
@@ -333,7 +351,7 @@ mod tests {
         // '密' is 3 UTF-8 bytes -> 3 fixed positions + 1 digit position.
         assert_eq!(src.positions.len(), 4);
         let mut batch = CandidateBatch::new();
-        src.fill_batch(&mut batch, 1);
+        src.fill_batch(&mut batch, 1).unwrap();
         let expected = "密0".as_bytes();
         assert_eq!(batch.get(0), Some(expected));
     }
@@ -341,14 +359,14 @@ mod tests {
     #[test]
     fn shard_advances_accurately() {
         let mut src = MaskSource::new("?d?d").unwrap();
-        let shard = src.take_shard(37).unwrap();
+        let shard = src.take_shard(37).unwrap().unwrap();
         match shard {
             WorkShard::Mask { count, .. } => assert_eq!(count, 37),
             _ => unreachable!(),
         }
         assert_eq!(src.remaining_estimate(), Some(63));
         let mut batch = CandidateBatch::new();
-        src.fill_batch(&mut batch, 1);
+        src.fill_batch(&mut batch, 1).unwrap();
         assert_eq!(batch.get(0), Some(&b"37"[..]));
     }
 }

@@ -56,11 +56,14 @@ password-cracking -f document.zip dictionary -w rockyou.txt --dedup
 cat passwords.txt | password-cracking -f document.zip dictionary -w -
 ```
 
-For files and directories, the wordlist is memory-mapped and read by byte offset,
-so file size does not raise memory use. Lines lose surrounding whitespace.
-Empty lines and lines that start with `#` are skipped. Candidates stay as bytes,
-so non-UTF-8 lists work. Passing `-w -` streams candidates from stdin (resuming
-from a checkpoint is not supported for stdin).
+File-backed lists are memory-mapped instead of copied into the heap. RSS still
+varies with the operating system's mapped-page working set. By default, lines lose
+surrounding whitespace and blank/comment lines are skipped. Add `--raw` to remove
+only line endings and preserve spaces, `#` prefixes and empty passwords.
+Candidates remain exact bytes, including non-UTF-8 input. `--dedup` compares full
+candidate bytes and uses memory proportional to unique candidate bytes.
+Stdin submits available candidates promptly and exits on a match or cancellation
+without waiting for EOF. Stdin does not support checkpoints.
 
 ### Brute-force
 
@@ -74,6 +77,9 @@ password-cracking -f document.zip brute-force -c digits --min-length 1 --max-len
 # Custom character set
 password-cracking -f document.zip brute-force -c "abc123!@#" --min-length 1 --max-length 8
 ```
+
+Custom alphabets enumerate Unicode scalar values, preserve their order and count
+lengths in characters, up to 20 characters.
 
 The keyspace for one length is `charset_size ^ length`. Every extra position
 multiplies the work by the charset size.
@@ -98,11 +104,12 @@ password-cracking -f document.zip mask -m "what??"
 | `?d` | Digits | 10 |
 | `?l` | Lowercase letters | 26 |
 | `?u` | Uppercase letters | 26 |
-| `?s` | Printable special characters | 31 |
-| `?a` | Printable ASCII | 93 |
+| `?s` | Printable special characters | 33 |
+| `?a` | Printable ASCII | 95 |
 | `??` | Literal `?` | 1 |
 
-Other characters are literals. A mask can hold at most 128 positions.
+Other characters are UTF-8 literals. A mask emits at most 128 password bytes.
+`?s` includes space and backslash; `?a` covers all 95 printable ASCII characters.
 
 ### Hybrid
 
@@ -126,13 +133,29 @@ that changes it, and `N + 1` number variants. Without append, drop the number
 variants. Rules apply to the original word, not to each other. With
 `--capitalize --l33t`, `password` yields `password`, `Password` and `p@$$w0rd`.
 
+Add `--chain-rules` to compose the selected rules in this fixed order: capitalize,
+upper, lower, toggle-case, l33t, reverse, duplicate, then append digits. The
+original word is still tried. For example:
+
+```bash
+password-cracking -f document.docx hybrid -w passwords.txt \
+  --chain-rules --capitalize --append-digits 99
+```
+
+`password` yields `password`, `Password`, and `Password0` through `Password99`.
+Case conversion and reversal preserve Unicode characters; reversal of non-UTF-8
+words retains byte semantics.
+
 ## Options
 
 | Option | Short | Description |
 |--------|-------|-------------|
 | `--file <PATH>` | `-f` | Target file |
 | `--threads <N>` | `-t` | Worker threads (default: all logical cores) |
-| `--quiet` | `-q` | Print only the result |
+| `--quiet` | `-q` | Print exact password bytes and a line ending |
+| `--password-hex` | | Print hexadecimal password bytes |
+| `--raw` | | Preserve dictionary/hybrid wordlist lines |
+| `--chain-rules` | | Compose hybrid rules |
 | `--checkpoint <PATH>` | | Save progress to a file |
 | `--resume` | | Continue from the checkpoint |
 | `--checkpoint-interval <SECS>` | | Seconds between checkpoint writes (default: 5) |
@@ -149,39 +172,42 @@ password-cracking dictionary -w passwords.txt -f document.zip -t 4
 
 ## Checkpoints
 
-Long dictionary, brute-force, mask and hybrid runs can stop and resume.
+Dictionary files/directories, brute-force, mask and hybrid runs can stop and resume.
+Stdin does not support either checkpoint option.
 
 ```bash
-# Start and write a checkpoint every 5 seconds
 password-cracking -f document.pdf brute-force -c alnum --min-length 1 --max-length 8 \
   --checkpoint progress.ck
 
-# Continue after Ctrl-C or a reboot
 password-cracking -f document.pdf brute-force -c alnum --min-length 1 --max-length 8 \
   --checkpoint progress.ck --resume
 ```
 
-The checkpoint stores the verified frontier: the start of the earliest batch
-that has not finished. A resume starts at that batch. A hard kill loses at most
-one checkpoint interval plus the batches in flight.
+The engine writes an initial checkpoint, updates it periodically, and saves the
+verified frontier after SIGINT/SIGTERM before returning. The frontier is the start
+of the earliest unfinished batch. Resuming may repeat that batch and later batches
+that finished out of order; it never intentionally skips unfinished candidates.
+A hard kill can lose progress since the most recent periodic write.
 
-The file holds four lines:
+Checkpoints are version 1 JSON. They contain the attack name and opaque cursor,
+a fingerprint of the generator configuration, SHA-256 hashes and canonical paths
+for the target and every wordlist, and verification options such as `--pdf-owner`.
+Paths are encoded to preserve non-UTF-8 filenames. Fingerprinting scans the input
+files when creating/restoring checkpoints, so large lists add startup work.
+Changing inputs, their membership, the attack configuration or verification
+options rejects a resume, including same-size content changes.
 
-```text
-brute-force
-5:0,0,0,0:1
-/absolute/path/to/document.pdf
-charset=303132333435363738396162...;min=1;max=8
-```
+The checkpoint path must not alias an input through a name, symlink or hard link.
+A `.txt` checkpoint inside a dictionary directory is rejected because it would
+become a wordlist on the next run. Writes use unique sibling temporary files and
+atomic replacement; unrelated files are not overwritten or removed. The engine
+removes its checkpoint after a successful or exhausted search and retains it on
+interruption or failure.
 
-The lines are the source name, the source position, the target path, and the
-attack configuration signature (charset/mask/wordlist/rules). Resume refuses to
-start when the source, target, or configuration parameters differ.
-
-The program deletes the checkpoint when the search ends, whether it finds a
-password or exhausts the keyspace. Dictionary resume assumes the wordlist did
-not change. After a resume, `--dedup` does not rebuild its duplicate set, so the
-program may check some candidates twice.
+Legacy four-line checkpoints are rejected because they cannot verify input
+contents or verification options. Start a new checkpoint when upgrading from that
+format. Keep all input files immutable while a run is active. Deduplication state
+is not rebuilt on resume, so duplicates may be retried.
 
 ## Character sets
 
@@ -190,9 +216,9 @@ program may check some candidates twice.
 | `digits` | `0123456789` | 10 |
 | `lower` | `abcdefghijklmnopqrstuvwxyz` | 26 |
 | `upper` | `ABCDEFGHIJKLMNOPQRSTUVWXYZ` | 26 |
-| `special` | Punctuation and symbols | 31 |
+| `special` | Punctuation and symbols | 33 |
 | `alnum` | Digits, lower and upper | 62 |
-| `all` | Digits, lower, upper and special | 93 |
+| `all` | Digits, lower, upper and special | 95 |
 
 Any other value is a custom character set. Duplicate characters are
 automatically deduplicated in order.
@@ -214,7 +240,9 @@ L33t substitutions: `a` to `@`, `e` to `3`, `i` to `1`, `o` to `0`, `s` to `$`.
 
 ## Scripting
 
-Quiet mode prints the password to stdout and keeps diagnostics on stderr.
+Quiet mode writes the exact password bytes followed by a newline, with diagnostics
+on stderr. Use `--password-hex` for binary passwords or passwords containing line
+endings when capturing the result in a shell variable.
 
 ```bash
 PASSWORD=$(password-cracking -q -f document.zip dictionary -w passwords.txt)
@@ -225,6 +253,8 @@ PASSWORD=$(password-cracking -q -f document.zip dictionary -w passwords.txt)
 | `0` | Password found |
 | `1` | Search finished, no password |
 | `2` | Invalid input or runtime error |
+| `130` | Interrupted by SIGINT; available checkpoint saved |
+| `143` | Interrupted by SIGTERM; available checkpoint saved |
 
 With `-q` and no match, stdout stays empty and stderr gets `not found`.
 
@@ -308,6 +338,7 @@ done
 | `Unsupported Office encryption version` | The file uses legacy CryptoAPI/ECMA-376 encryption. |
 | `Checkpoint belongs to target ...` | The checkpoint was made for another file. Use a new path. |
 | `Checkpoint parameters do not match ...` | The charset, mask, wordlist, or rules changed since the checkpoint was saved. |
-| Resume misses a password | The wordlist contents changed on disk between runs. |
+| Resume reports changed contents | Input SHA-256 fingerprints differ; start a new checkpoint. |
+| Legacy checkpoint rejected | Four-line files lack complete identity information; start a new checkpoint. |
 | Office is slow | Every candidate costs about 100,000 hash iterations. Use a dictionary or hybrid attack. |
 | No progress bar | stdout is not a terminal. |

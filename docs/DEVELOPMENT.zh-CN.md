@@ -38,11 +38,14 @@ scripts/           发布、安装、manifest 和 APT 脚本
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --all-targets --all-features -- -D warnings
+cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test
 cargo audit
 cargo machete
 bash scripts/test-package-manifests.sh
+python3 scripts/test-distribution.py
+actionlint
+cargo +1.89.0 check --locked --all-targets --all-features
 cargo publish --dry-run --allow-dirty
 ```
 
@@ -51,14 +54,14 @@ cargo publish --dry-run --allow-dirty
 
 ## 架构
 
-- `PasswordSource` 通过 `next_shard`（用于暴力、Mask 和 mmap 字典切片的紧凑区间描
+- `PasswordSource` 通过 `take_shard`（用于暴力、Mask 和 mmap 字典切片的紧凑区间描
   述）或 `fill_batch`（扁平连续字节缓冲 `CandidateBatch`）生成候选，不会把整个密
   钥空间放进内存。
 - `PasswordVerifier` 通过 `quick_check`、`verify`、`verify_batch` 和
   `verify_prefix_group` 校验候选。
 - 生成线程通过有界 FIFO 通道把分片或批次交给固定数量的 worker 线程。FIFO 顺序让
   检查点可以保存最早一个未完成任务的起点。
-- 引擎只在批次或分片完成后写检查点。保存的是已验证前沿，不是生成器的当前位置。
+- 引擎写入初始、周期和中断检查点，只有完整验证的批次才能推进前沿。前沿记录窗口有界，完成时立即清理。
 - 批次大小从 32 开始，按约 250 毫秒的目标调整，上限为 65,536。
 - `quick_check` 对 ZIP ZipCrypto（12 字节加密头）和 WinZip AES（仅计算包含 2 字
   节校验值的单个 PBKDF2-HMAC-SHA1 块）进行快速过滤。PDF 和 Office 使用默认的
@@ -86,7 +89,7 @@ cargo publish --dry-run --allow-dirty
 
 ```rust
 impl PasswordVerifier for MyVerifier {
-    fn verify(&self, password: &[u8]) -> bool { /* 最终校验 */ }
+    fn verify(&self, password: &[u8]) -> anyhow::Result<bool> { Ok(false) /* 最终校验 */ }
     fn format_name(&self) -> &'static str { "MyFormat" }
     fn encryption_info(&self) -> &str { "..." }
 }
@@ -100,13 +103,17 @@ impl PasswordVerifier for MyVerifier {
 4. 为顺序、边界和检查点往返添加单元测试。
 5. 添加端到端测试。
 
-`checkpoint()` 和 `restore()` 使用不透明字符串。引擎还会保存攻击模式名称、规范化
-后的目标路径以及 `config_signature()`，续跑时如果不一致就拒绝启动。
+`fill_batch()` 返回 `Result<bool>`，false 时仍可能包含最后一个批次，调用方应先处理批次。
+`verify()`、`verify_batch()` 和 `verify_prefix_group()` 返回 `Result`，错误不能当作密码不匹配。
+阻塞输入源通过 `set_cancellation()` 响应停止，并通过 `input_paths()` 声明需要保护和核对的文件/目录。
+`checkpoint()` 和 `restore()` 使用不透明位置字符串；版本化 JSON 同时绑定 SHA-256 输入指纹、
+生成配置和 `VerifyOptions`。旧四行格式不接受。`CrackResult.password` 是 `Option<Vec<u8>>`，
+可用 `password_utf8()` 获取有效 UTF-8 文本；`new_with_verifier()` 支持注入验证器测试调度。
 
 ## 测试
 
 单元测试放在代码旁边的 `#[cfg(test)] mod tests` 中。端到端测试位于
-`tests/e2e.rs`，使用 `examples/` 中的文件。
+`tests/e2e.rs` 和 `tests/regressions.rs`，覆盖真实文件、路径保护、原始字节、持续 stdin、信号取消和恢复。
 
 除 `test_unicode.docx` 使用 `密码92eo` 外，其他测试文件的密码都是 `92eo`。
 只接受 owner 密码的 PDF 需要 `VerifyOptions { try_pdf_owner: true }` 或
@@ -178,3 +185,19 @@ APT 公钥地址为
 
 本项目仅用于授权的密码恢复和安全测试。不要提交凭据、私钥、token 或真实用户
 数据。发现漏洞时请私下报告，不要在公开 issue 中附带利用代码。
+
+## 更新依赖与性能复测
+
+在仓库根目录执行（需要 Python 3.11+、Cargo 和 uv）：
+
+```bash
+uv run --project examples python scripts/update-dependencies.py --sync
+uv run --project examples python scripts/update-dependencies.py --check
+uv run --project examples python scripts/update-dependencies.py --verify-msrv
+cargo build --release --locked
+python3 scripts/benchmark.py --threads 4 --runs 3 --output benchmark.json
+```
+
+更新器查询当前稳定发行版，更新 Rust/Python 清单及锁文件，并核对最低 Rust 版本。
+基准使用固定候选空间、预热和多次测量，保存计数、参数、机器信息和中位速度。
+发布脚本原子推送分支和标签；手动分发从指定标签检出，缺少 APT 签名密钥时跳过该渠道。

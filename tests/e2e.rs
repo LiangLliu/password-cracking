@@ -44,7 +44,9 @@ fn crack_with(
     let engine =
         CrackerEngine::new_with_options(file, source, Some(2), options).expect("build engine");
     let result = engine.crack(true).expect("crack runs");
-    result.password
+    result
+        .password
+        .map(|bytes| String::from_utf8(bytes).expect("fixture password is UTF-8"))
 }
 
 #[test]
@@ -333,8 +335,17 @@ fn cli_stdin_dictionary_and_toggle_case_and_resume_validation() {
     // 3. `--resume` rejects mismatched config_signature (line 4) and accepts matching signature.
     let ckpt = tempfile::NamedTempFile::new().unwrap();
     let target = example("test.zip").canonicalize().unwrap();
-    std::fs::write(ckpt.path(), format!("mask\n9,2,4,0\n{}\nmask:?d?d?l?l\n", target.display()))
+    let mut checkpoint_source =
+        password_cracking::generators::mask::MaskSource::new("?d?d?l?l").unwrap();
+    password_cracking::generators::PasswordSource::restore(&mut checkpoint_source, "9,2,4,0")
         .unwrap();
+    password_cracking::checkpoint::save_checkpoint(
+        ckpt.path(),
+        &target,
+        &checkpoint_source,
+        password_cracking::formats::VerifyOptions::default(),
+    )
+    .unwrap();
 
     let mismatch = Command::new(bin)
         .args(["-q", "-f"])

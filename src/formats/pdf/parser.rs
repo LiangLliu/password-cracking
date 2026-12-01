@@ -145,10 +145,37 @@ pub(super) fn parse_encryption(data: &[u8]) -> Result<PdfEncryption> {
         &owned_dict
     };
 
-    let version = parse_int(enc_dict, b"/V").unwrap_or(0);
-    let revision = parse_int(enc_dict, b"/R").unwrap_or(0);
-    let length = parse_int(enc_dict, b"/Length").unwrap_or(40);
-    let permissions = parse_i32(enc_dict, b"/P").unwrap_or(0);
+    anyhow::ensure!(
+        parse_dict_value(enc_dict, b"/Filter").is_some_and(|v| v == b"/Standard"),
+        "Unsupported PDF security handler (expected /Standard)"
+    );
+    let version = parse_int(enc_dict, b"/V").context("Missing or invalid /V in PDF")?;
+    let revision = parse_int(enc_dict, b"/R").context("Missing or invalid /R in PDF")?;
+    anyhow::ensure!(
+        matches!((version, revision), (1, 2) | (2, 2) | (2, 3) | (4, 4) | (5, 5) | (5, 6)),
+        "Unsupported PDF encryption version/revision: V={version}, R={revision}"
+    );
+    let length = match parse_dict_value(enc_dict, b"/Length") {
+        Some(_) => parse_int(enc_dict, b"/Length").context("Invalid PDF /Length")?,
+        None => {
+            if version >= 5 {
+                256
+            } else {
+                40
+            }
+        }
+    };
+    anyhow::ensure!(revision != 2 || length == 40, "PDF revision 2 requires a 40-bit key");
+    anyhow::ensure!(
+        match version {
+            1 => length == 40,
+            2 | 4 => (40..=128).contains(&length) && length.is_multiple_of(8),
+            5 => length == 256,
+            _ => false,
+        },
+        "Unsupported PDF key length: {length} bits"
+    );
+    let permissions = parse_i32(enc_dict, b"/P").context("Missing or invalid /P in PDF")?;
     let owner_hash = parse_pdf_string(enc_dict, b"/O").context("Missing /O")?;
     let user_hash = parse_pdf_string(enc_dict, b"/U").context("Missing /U")?;
     // R>=4 mixes this flag into the file key. The default is true.
@@ -156,10 +183,11 @@ pub(super) fn parse_encryption(data: &[u8]) -> Result<PdfEncryption> {
         .map(|v| !v.trim_ascii().eq_ignore_ascii_case(b"false"))
         .unwrap_or(true);
 
-    if owner_hash.len() < 32 {
+    let entry_size = if version >= 5 { 48 } else { 32 };
+    if owner_hash.len() != entry_size {
         bail!("Invalid /O entry length in PDF");
     }
-    if user_hash.len() < 32 {
+    if user_hash.len() != entry_size {
         bail!("Invalid /U entry length in PDF");
     }
 
@@ -397,6 +425,10 @@ fn parse_id_array(trailer: &[u8]) -> Result<Vec<u8>> {
     while i < after.len() {
         if after[i] == b'<' {
             let end = skip_hex_string(after, i);
+            anyhow::ensure!(
+                end > i + 1 && after.get(end - 1) == Some(&b'>'),
+                "Unterminated PDF /ID hex string"
+            );
             let inner = after[i + 1..end - 1].trim_ascii();
             return hex_decode_bytes(inner);
         }
@@ -506,7 +538,12 @@ fn parse_int(dict: &[u8], key: &[u8]) -> Option<u32> {
 /// producers (e.g. `-1028`), so it must not be parsed as `u32`.
 fn parse_i32(dict: &[u8], key: &[u8]) -> Option<i32> {
     let val = parse_dict_value(dict, key)?;
-    std::str::from_utf8(val).ok()?.parse().ok()
+    let integer: i64 = std::str::from_utf8(val).ok()?.parse().ok()?;
+    if (i32::MIN as i64..=u32::MAX as i64).contains(&integer) {
+        Some(integer as i32)
+    } else {
+        None
+    }
 }
 
 /// Parse either a `<hex>` string or `(literal)` string for a top-level dictionary key.
@@ -633,8 +670,8 @@ fn hex_decode_bytes(bytes: &[u8]) -> Result<Vec<u8>> {
             hi = Some(nib);
         }
     }
-    if hi.is_some() {
-        bail!("Hex string has odd length");
+    if let Some(nibble) = hi {
+        out.push(nibble << 4);
     }
     Ok(out)
 }
@@ -650,6 +687,26 @@ fn key_length(bits: u32) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncated_hex_ids_and_all_fixture_prefixes_do_not_panic() {
+        for bytes in [b"<< /ID [<".as_slice(), b"<< /ID [<f".as_slice()] {
+            assert!(parse_id_array(bytes).is_err());
+        }
+        for file in ["examples/test.pdf", "examples/test_r6.pdf"] {
+            let bytes = std::fs::read(file).unwrap();
+            for end in 0..=bytes.len() {
+                assert!(std::panic::catch_unwind(|| parse_encryption(&bytes[..end])).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn hex_strings_pad_an_odd_nibble_and_permissions_accept_unsigned_bits() {
+        assert_eq!(hex_decode_bytes(b"abc").unwrap(), vec![0xab, 0xc0]);
+        assert_eq!(parse_i32(b"<< /P 4294967292 >>", b"/P"), Some(-4));
+        assert_eq!(parse_i32(b"<< /P -1028 >>", b"/P"), Some(-1028));
+    }
 
     #[test]
     fn hex_decode_basic() {

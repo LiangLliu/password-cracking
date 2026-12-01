@@ -36,18 +36,32 @@ jobs:
     outputs:
       version: ${{ steps.v.outputs.version }}
       tag: ${{ steps.v.outputs.tag }}
+      apt_enabled: ${{ steps.credentials.outputs.apt_enabled }}
     steps:
       - id: v
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
         run: |
-          version="${{ inputs.version }}"
+          version="${REQUESTED_VERSION}"
           version="${version#v}"
-          if [ -z "$version" ]; then
-            echo "::error::version input is empty"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::version must be a semantic version"
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
           echo "Publishing password-cracking $version"
+
+      - id: credentials
+        env:
+          APT_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+        run: |
+          if [ -n "$APT_KEY" ]; then
+            echo "apt_enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "apt_enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::APT signing key is missing; leaving the existing repository untouched"
+          fi
 
   # ---------------------------------------------------------------------------
   # APT repository on GitHub Pages (Debian / Ubuntu / Raspberry Pi OS)
@@ -55,10 +69,15 @@ jobs:
   apt:
     name: APT repository
     needs: prepare
+    if: needs.prepare.outputs.apt_enabled == 'true'
+    concurrency:
+      group: apt-repository
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ needs.prepare.outputs.tag }}
           fetch-depth: 1
 
       - name: Install packaging tools
@@ -98,14 +117,13 @@ jobs:
             printf '%s\n' "$APT_GPG_PRIVATE_KEY" > "$RUNNER_TEMP/apt-signing-key.asc"
             args+=(--gpg-key "$RUNNER_TEMP/apt-signing-key.asc")
           else
-            echo "::warning::APT_GPG_PRIVATE_KEY is not configured; publishing an unsigned repository"
+            echo "::error::APT signing key is required"
+            exit 1
           fi
           bash scripts/build-apt-repo.sh "${args[@]}"
 
-          # The public key is part of the site, so `curl .../key.gpg` always works.
-          if [ -f packaging/apt/password-cracking.gpg ]; then
-            cp packaging/apt/password-cracking.gpg site/key.gpg
-          fi
+          # Keep the key exported by the signer, including after key rotation.
+          test -s site/key.gpg
 
           cd site
           git config user.name "github-actions[bot]"
@@ -140,6 +158,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
 
       - name: Download release assets
         run: |
@@ -204,6 +224,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
 
       - name: Download release assets
         run: |
@@ -269,6 +291,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
 
       - name: Download static Linux binaries
         run: |
@@ -320,6 +344,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable

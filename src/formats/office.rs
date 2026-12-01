@@ -279,8 +279,10 @@ impl OfficeVerifier {
             .enc
             .hash_algorithm
             .digest_into(&input[..h.len() + 8], &mut derived);
-        let key_len = ((self.enc.key_bits / 8) as usize).min(d_len).min(out.len());
-        out[..key_len].copy_from_slice(&derived[..key_len]);
+        let key_len = ((self.enc.key_bits / 8) as usize).min(out.len());
+        out[..key_len].fill(0x36);
+        let copied = key_len.min(d_len);
+        out[..copied].copy_from_slice(&derived[..copied]);
         key_len
     }
 
@@ -314,7 +316,7 @@ impl OfficeVerifier {
         let vh_len = self
             .enc
             .hash_algorithm
-            .digest_into(verifier_input, &mut verifier_hash);
+            .digest_into(verifier_input.get(..self.enc.salt.len())?, &mut verifier_hash);
 
         // Decrypt encryptedVerifierHashValue with key2 and salt as IV
         let mut stack_stored = [0u8; 128];
@@ -333,11 +335,12 @@ impl OfficeVerifier {
 }
 
 impl PasswordVerifier for OfficeVerifier {
-    fn verify(&self, password: &[u8]) -> bool {
-        self.verify_password(password, None).unwrap_or(false)
+    fn verify(&self, password: &[u8]) -> Result<bool> {
+        self.verify_password(password, None)
+            .context("Invalid Office verification parameters")
     }
 
-    fn verify_batch(&self, batch: &CandidateBatch, stop: &AtomicBool) -> BatchCheckResult {
+    fn verify_batch(&self, batch: &CandidateBatch, stop: &AtomicBool) -> Result<BatchCheckResult> {
         let mut attempts = 0u64;
         for (idx, pw) in batch.iter().enumerate() {
             if stop.load(Ordering::Relaxed) {
@@ -345,19 +348,20 @@ impl PasswordVerifier for OfficeVerifier {
             }
             match self.verify_password(pw, Some(stop)) {
                 Some(true) => {
-                    return BatchCheckResult {
+                    return Ok(BatchCheckResult {
                         matched: Some(idx),
                         attempts: attempts + 1,
-                    };
+                    });
                 }
                 Some(false) => attempts += 1,
-                None => break,
+                None if stop.load(Ordering::Relaxed) => break,
+                None => bail!("Invalid Office verification parameters"),
             }
         }
-        BatchCheckResult {
+        Ok(BatchCheckResult {
             matched: None,
             attempts,
-        }
+        })
     }
 
     fn verify_prefix_group(
@@ -365,7 +369,7 @@ impl PasswordVerifier for OfficeVerifier {
         prefix: &[u8],
         last_bytes: &[u8],
         stop: &AtomicBool,
-    ) -> BatchCheckResult {
+    ) -> Result<BatchCheckResult> {
         let mut pbuf = PrefixBuf::new(prefix);
         let mut attempts = 0u64;
         for (idx, &b) in last_bytes.iter().enumerate() {
@@ -375,19 +379,20 @@ impl PasswordVerifier for OfficeVerifier {
             let cand = pbuf.with_last(b);
             match self.verify_password(cand, Some(stop)) {
                 Some(true) => {
-                    return BatchCheckResult {
+                    return Ok(BatchCheckResult {
                         matched: Some(idx),
                         attempts: attempts + 1,
-                    };
+                    });
                 }
                 Some(false) => attempts += 1,
-                None => break,
+                None if stop.load(Ordering::Relaxed) => break,
+                None => bail!("Invalid Office verification parameters"),
             }
         }
-        BatchCheckResult {
+        Ok(BatchCheckResult {
             matched: None,
             attempts,
-        }
+        })
     }
 
     fn format_name(&self) -> &'static str {
@@ -450,7 +455,11 @@ fn parse_encryption_info(path: &Path) -> Result<AgileEncryption> {
             return Err(e).context("No EncryptionInfo stream found");
         }
     };
-    std::io::Read::read_to_end(&mut stream, &mut enc_info)?;
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(&mut stream, 1024 * 1024 + 1),
+        &mut enc_info,
+    )?;
+    anyhow::ensure!(enc_info.len() <= 1024 * 1024, "EncryptionInfo exceeds the 1 MiB size limit");
 
     if enc_info.len() < 8 {
         bail!("EncryptionInfo too short");
@@ -467,114 +476,81 @@ fn parse_encryption_info(path: &Path) -> Result<AgileEncryption> {
     let raw_xml = std::str::from_utf8(&enc_info[8..]).context("Invalid XML in EncryptionInfo")?;
     let xml = raw_xml.trim_matches('\0').trim_start_matches('\u{FEFF}');
 
-    // Locate `<p:encryptedKey ...>` or `<encryptedKey ...>` element tag cleanly.
-    let tag_start = find_encrypted_key_tag(xml).context("No encryptedKey element in XML")?;
-    let rest = &xml[tag_start..];
-    let tag_end = find_tag_end(rest).context("Unterminated encryptedKey element in XML")?;
-    let key_xml = &rest[..tag_end];
-
-    parse_agile_xml(key_xml)
+    parse_agile_xml(xml)
 }
 
-fn find_encrypted_key_tag(xml: &str) -> Option<usize> {
-    for tag in ["<p:encryptedKey", "<encryptedKey"] {
-        let mut offset = 0usize;
-        while let Some(rel) = xml[offset..].find(tag) {
-            let start = offset + rel;
-            let after = start + tag.len();
-            if xml.as_bytes()[after..]
-                .first()
-                .is_some_and(|&b| b.is_ascii_whitespace() || b == b'>' || b == b'/')
-            {
-                return Some(start);
-            }
-            offset = after;
-        }
-    }
-    None
-}
-
-fn find_tag_end(xml: &str) -> Option<usize> {
-    let bytes = xml.as_bytes();
-    let mut quote: Option<u8> = None;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        match quote {
-            Some(q) => {
-                if b == q {
-                    quote = None;
-                }
-            }
-            None => match b {
-                b'"' | b'\'' => quote = Some(b),
-                b'>' => return Some(i + 1),
-                _ => {}
-            },
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Parse Agile Encryption parameters from the `<p:encryptedKey ...>` XML element.
+/// Parse the password key encryptor by expanded XML name, independent of prefix.
 fn parse_agile_xml(xml: &str) -> Result<AgileEncryption> {
-    let spin_count: u32 = extract_attr(xml, "spinCount")?
-        .parse()
-        .context("Invalid spinCount")?;
-    // A malicious or corrupt file could request billions of hash iterations,
-    // hanging the cracker. Real Office files use 100,000.
-    if spin_count > 5_000_000 {
-        bail!("Unreasonable spinCount {spin_count} (limit: 5,000,000)");
-    }
-    let key_bits: u32 = extract_attr(xml, "keyBits")?
-        .parse()
-        .context("Invalid keyBits")?;
-    if !matches!(key_bits, 128 | 192 | 256) {
-        bail!("Unsupported AES keyBits: {key_bits} (expected 128, 192, or 256)");
-    }
-
-    let hash_size: usize = extract_attr(xml, "hashSize")?
-        .parse()
-        .context("Invalid hashSize")?;
-    let block_size: usize = extract_attr(xml, "blockSize")?
-        .parse()
-        .context("Invalid blockSize")?;
-    if block_size != 16 {
-        bail!("Unsupported AES block size: {block_size} (expected 16)");
-    }
-    let hash_name = extract_attr(xml, "hashAlgorithm")?;
+    const PASSWORD_NAMESPACE: &str =
+        "http://schemas.microsoft.com/office/2006/keyEncryptor/password";
+    let doc = roxmltree::Document::parse_with_options(
+        xml,
+        roxmltree::ParsingOptions {
+            allow_dtd: false,
+            nodes_limit: 10_000,
+            ..Default::default()
+        },
+    )
+    .context("Invalid Agile EncryptionInfo XML")?;
+    let key = doc
+        .descendants()
+        .find(|node| {
+            node.has_tag_name((PASSWORD_NAMESPACE, "encryptedKey"))
+                || (node.is_element()
+                    && node.tag_name().namespace().is_none()
+                    && node.tag_name().name() == "encryptedKey")
+        })
+        .context("No password encryptedKey element in XML")?;
+    let attr = |name: &str| {
+        key.attribute(name)
+            .with_context(|| format!("Attribute {name} not found in encryptedKey"))
+    };
+    anyhow::ensure!(
+        attr("cipherAlgorithm")?.eq_ignore_ascii_case("AES"),
+        "Unsupported Office cipherAlgorithm"
+    );
+    anyhow::ensure!(
+        attr("cipherChaining")? == "ChainingModeCBC",
+        "Unsupported Office cipherChaining (expected ChainingModeCBC)"
+    );
+    let spin_count: u32 = attr("spinCount")?.parse().context("Invalid spinCount")?;
+    anyhow::ensure!(
+        spin_count <= 5_000_000,
+        "Unreasonable spinCount {spin_count} (limit: 5,000,000)"
+    );
+    let key_bits: u32 = attr("keyBits")?.parse().context("Invalid keyBits")?;
+    anyhow::ensure!(matches!(key_bits, 128 | 192 | 256), "Unsupported AES keyBits: {key_bits}");
+    let block_size: usize = attr("blockSize")?.parse().context("Invalid blockSize")?;
+    anyhow::ensure!(block_size == 16, "Unsupported AES block size: {block_size}");
+    let hash_name = attr("hashAlgorithm")?;
     let hash_algorithm = HashAlgorithm::from_name(hash_name)
-        .context(format!("Unsupported hash algorithm: {hash_name}"))?;
-    if hash_size == 0 || hash_size > hash_algorithm.digest_len() {
-        bail!("Invalid hashSize {hash_size} for {hash_name}");
-    }
-
+        .with_context(|| format!("Unsupported hash algorithm: {hash_name}"))?;
+    let hash_size: usize = attr("hashSize")?.parse().context("Invalid hashSize")?;
+    anyhow::ensure!(
+        hash_size == hash_algorithm.digest_len(),
+        "Invalid hashSize {hash_size} for {hash_name}"
+    );
+    let salt_size: usize = attr("saltSize")?.parse().context("Invalid saltSize")?;
+    anyhow::ensure!((1..=65_536).contains(&salt_size), "Invalid Office saltSize: {salt_size}");
     let b64 = base64::engine::general_purpose::STANDARD;
     let salt = b64
-        .decode(extract_attr(xml, "saltValue")?)
+        .decode(attr("saltValue")?)
         .context("Invalid saltValue base64")?;
-    if salt.len() < 16 {
-        bail!("Invalid Office saltValue length: {} (expected >= 16 bytes)", salt.len());
-    }
+    anyhow::ensure!(salt.len() == salt_size, "Office saltValue length does not match saltSize");
     let encrypted_verifier_hash_input = b64
-        .decode(extract_attr(xml, "encryptedVerifierHashInput")?)
+        .decode(attr("encryptedVerifierHashInput")?)
         .context("Invalid encryptedVerifierHashInput base64")?;
     let encrypted_verifier_hash_value = b64
-        .decode(extract_attr(xml, "encryptedVerifierHashValue")?)
+        .decode(attr("encryptedVerifierHashValue")?)
         .context("Invalid encryptedVerifierHashValue base64")?;
-
-    if encrypted_verifier_hash_input.is_empty()
-        || !encrypted_verifier_hash_input.len().is_multiple_of(16)
-    {
-        bail!("Invalid encryptedVerifierHashInput length");
-    }
-    if encrypted_verifier_hash_value.len() < hash_size
-        || !encrypted_verifier_hash_value.len().is_multiple_of(16)
-    {
-        bail!("Invalid encryptedVerifierHashValue length");
-    }
-
+    anyhow::ensure!(
+        encrypted_verifier_hash_input.len() == salt_size.div_ceil(16) * 16,
+        "Invalid encryptedVerifierHashInput length"
+    );
+    anyhow::ensure!(
+        encrypted_verifier_hash_value.len() == hash_size.div_ceil(16) * 16,
+        "Invalid encryptedVerifierHashValue length"
+    );
     Ok(AgileEncryption {
         spin_count,
         key_bits,
@@ -586,41 +562,6 @@ fn parse_agile_xml(xml: &str) -> Result<AgileEncryption> {
     })
 }
 
-/// Extract an XML attribute value by exact name (requiring leading ASCII whitespace
-/// and supporting both `"` and `'` quotes as well as optional whitespace around `=`).
-fn extract_attr<'a>(xml: &'a str, attr: &str) -> Result<&'a str> {
-    let bytes = xml.as_bytes();
-    let mut offset = 0usize;
-    while let Some(rel) = xml[offset..].find(attr) {
-        let start = offset + rel;
-        let after_name = start + attr.len();
-        let before_ok = start > 0 && bytes[start - 1].is_ascii_whitespace();
-        if before_ok {
-            let mut j = after_name;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'=' {
-                j += 1;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
-                    let quote = bytes[j];
-                    let val_start = j + 1;
-                    let val_end = bytes[val_start..]
-                        .iter()
-                        .position(|&b| b == quote)
-                        .with_context(|| format!("Unterminated attribute {attr}"))?;
-                    return Ok(&xml[val_start..val_start + val_end]);
-                }
-            }
-        }
-        offset = after_name;
-    }
-    bail!("Attribute {attr} not found in XML")
-}
-
 /// Raw AES-CBC decryption WITHOUT padding removal into `out` (`out.len() == ciphertext.len()`).
 #[inline]
 fn aes_cbc_decrypt_into(key: &[u8], iv: &[u8], ciphertext: &[u8], out: &mut [u8]) -> Option<()> {
@@ -630,7 +571,9 @@ fn aes_cbc_decrypt_into(key: &[u8], iv: &[u8], ciphertext: &[u8], out: &mut [u8]
     {
         return None;
     }
-    let iv_arr: [u8; 16] = iv.get(..16)?.try_into().ok()?;
+    let mut iv_arr = [0x36u8; 16];
+    let copied = iv.len().min(16);
+    iv_arr[..copied].copy_from_slice(&iv[..copied]);
 
     macro_rules! cbc_decrypt_into {
         ($aes_ty:ty, $key:expr) => {{
@@ -671,6 +614,129 @@ fn aes_cbc_decrypt_into(key: &[u8], iv: &[u8], ciphertext: &[u8], out: &mut [u8]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reference_digest(algorithm: HashAlgorithm, data: &[u8]) -> Vec<u8> {
+        match algorithm {
+            HashAlgorithm::Sha1 => sha1::Sha1::digest(data).to_vec(),
+            HashAlgorithm::Sha256 => sha2::Sha256::digest(data).to_vec(),
+            HashAlgorithm::Sha384 => sha2::Sha384::digest(data).to_vec(),
+            HashAlgorithm::Sha512 => sha2::Sha512::digest(data).to_vec(),
+        }
+    }
+
+    fn reference_encrypt(key: &[u8], salt: &[u8], plain: &[u8]) -> Vec<u8> {
+        use cipher::BlockCipherEncrypt;
+        let mut data = plain.to_vec();
+        data.resize(data.len().div_ceil(16) * 16, 0);
+        let mut previous = [0x36u8; 16];
+        let copied = salt.len().min(16);
+        previous[..copied].copy_from_slice(&salt[..copied]);
+        macro_rules! encrypt {
+            ($aes:ty) => {{
+                let aes = <$aes>::new_from_slice(key).unwrap();
+                for part in data.chunks_exact_mut(16) {
+                    let mut block = cipher::Block::<$aes>::default();
+                    for i in 0..16 {
+                        block[i] = part[i] ^ previous[i];
+                    }
+                    aes.encrypt_block(&mut block);
+                    part.copy_from_slice(&block);
+                    previous.copy_from_slice(&block);
+                }
+            }};
+        }
+        match key.len() {
+            16 => encrypt!(aes::Aes128),
+            24 => encrypt!(aes::Aes192),
+            32 => encrypt!(aes::Aes256),
+            _ => panic!("invalid reference key"),
+        }
+        data
+    }
+
+    fn reference_xml(algorithm: HashAlgorithm, key_bits: u32, salt_size: usize) -> String {
+        let candidate = "密码42".as_bytes();
+        let salt = (0..salt_size).map(|i| (i % 256) as u8).collect::<Vec<_>>();
+        let input = (0..salt_size)
+            .map(|i| ((i + 91) % 256) as u8)
+            .collect::<Vec<_>>();
+        let hash = reference_derive_hash(algorithm, &salt, candidate, 17);
+        let derive = |block: &[u8]| {
+            let mut message = hash.clone();
+            message.extend_from_slice(block);
+            let mut key = reference_digest(algorithm, &message);
+            key.resize(key_bits as usize / 8, 0x36);
+            key
+        };
+        let encrypted_input =
+            reference_encrypt(&derive(&BLK_KEY_VERIFIER_HASH_INPUT), &salt, &input);
+        let encrypted_hash = reference_encrypt(
+            &derive(&BLK_KEY_ENCRYPTED_VERIFIER_HASH_VALUE),
+            &salt,
+            &reference_digest(algorithm, &input),
+        );
+        let name = match algorithm {
+            HashAlgorithm::Sha1 => "SHA1",
+            HashAlgorithm::Sha256 => "SHA256",
+            HashAlgorithm::Sha384 => "SHA384",
+            HashAlgorithm::Sha512 => "SHA512",
+        };
+        let b64 = base64::engine::general_purpose::STANDARD;
+        format!(
+            "<encryption xmlns:q=\"http://schemas.microsoft.com/office/2006/keyEncryptor/password\">\
+             <q:encryptedKey spinCount=\"17\" keyBits=\"{key_bits}\" blockSize=\"16\" \
+             cipherAlgorithm=\"AES\" cipherChaining=\"ChainingModeCBC\" \
+             hashAlgorithm=\"{name}\" hashSize=\"{}\" saltSize=\"{salt_size}\" \
+             saltValue=\"{}\" encryptedVerifierHashInput=\"{}\" encryptedVerifierHashValue=\"{}\"/>\
+             </encryption>",
+            algorithm.digest_len(),
+            b64.encode(salt),
+            b64.encode(encrypted_input),
+            b64.encode(encrypted_hash),
+        )
+    }
+
+    #[test]
+    fn agile_hash_algorithms_and_aes_strengths_match_reference_authentication() {
+        for algorithm in [
+            HashAlgorithm::Sha1,
+            HashAlgorithm::Sha256,
+            HashAlgorithm::Sha384,
+            HashAlgorithm::Sha512,
+        ] {
+            for bits in [128, 192, 256] {
+                let xml = reference_xml(algorithm, bits, 16);
+                let verifier = OfficeVerifier {
+                    enc: parse_agile_xml(&xml).unwrap(),
+                };
+                assert!(verifier.verify("密码42".as_bytes()).unwrap(), "{algorithm:?} AES-{bits}");
+                assert!(!verifier.verify(b"incorrect").unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn agile_salt_padding_and_verifier_padding_match_reference() {
+        for size in [1, 8, 17, 32] {
+            let xml = reference_xml(HashAlgorithm::Sha512, 256, size);
+            let verifier = OfficeVerifier {
+                enc: parse_agile_xml(&xml).unwrap(),
+            };
+            assert!(verifier.verify("密码42".as_bytes()).unwrap());
+        }
+    }
+
+    #[test]
+    fn agile_xml_rejects_unsupported_ciphers_and_dtds() {
+        let xml = reference_xml(HashAlgorithm::Sha512, 256, 16);
+        assert!(
+            parse_agile_xml(&xml.replace("cipherAlgorithm=\"AES\"", "cipherAlgorithm=\"DES\""))
+                .is_err()
+        );
+        assert!(
+            parse_agile_xml(&format!("<!DOCTYPE encryption [<!ENTITY x \"x\">]>{xml}")).is_err()
+        );
+    }
 
     fn reference_derive_hash(
         alg: HashAlgorithm,
@@ -736,11 +802,13 @@ mod tests {
     }
 
     #[test]
-    fn extract_attr_respects_boundaries_and_quotes() {
-        let xml = r#"<p:encryptedKey other_spinCount="999" spinCount = '100000' keyBits="256"/>"#;
-        assert_eq!(extract_attr(xml, "spinCount").unwrap(), "100000");
-        assert_eq!(extract_attr(xml, "keyBits").unwrap(), "256");
-        assert!(extract_attr(xml, "Bits").is_err());
+    fn xml_attributes_respect_boundaries_and_quotes() {
+        let doc = roxmltree::Document::parse("<encryptedKey spinCount='100000' keyBits=\"256\"/>")
+            .unwrap();
+        let key = doc.root_element();
+        assert_eq!(key.attribute("spinCount"), Some("100000"));
+        assert_eq!(key.attribute("keyBits"), Some("256"));
+        assert_eq!(key.attribute("Bits"), None);
     }
 
     #[test]

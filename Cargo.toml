@@ -2,12 +2,11 @@
 name = "password-cracking"
 version = "0.2.1"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.100"
 description = "High-performance ZIP, PDF and Office password cracker"
 license = "MIT"
 authors = ["LiangLliu <max1141847753@gmail.com>"]
 repository = "https://github.com/LiangLliu/password-cracking"
-homepage = "https://github.com/LiangLliu/password-cracking"
 documentation = "https://github.com/LiangLliu/password-cracking#readme"
 readme = "README.md"
 keywords = ["password", "cracker", "zip", "pdf", "office"]
@@ -22,56 +21,58 @@ exclude = [
 
 [dependencies]
 # CLI
-clap = { version = "4.6", features = ["derive", "cargo"] }
-clap_complete = "4.6"
-clap_mangen = "0.3"
+clap = { version = "4.6.10", features = ["derive", "cargo"] }
+clap_complete = "4.6.12"
+clap_mangen = "0.3.4"
 
 # Concurrency
-crossbeam-channel = "0.5"
+crossbeam-channel = "0.5.17"
 
 # Progress
-indicatif = "0.18"
+indicatif = "0.18.6"
 
 # Errors
-anyhow = "1.0"
+anyhow = "1.0.105"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tempfile = "3.27.0"
 
 # ZIP
-zip = { version = "9.5", default-features = false, features = ["aes-crypto", "deflate"] }
+zip = { version = "9.9.0", default-features = false, features = ["aes-crypto", "deflate"] }
 
 # Crypto: hashes
-sha2 = "0.11"
-sha1 = "0.11"
-md-5 = "0.11"
+sha2 = "0.11.3"
+sha1 = "0.11.0"
+md-5 = "0.11.0"
 
 # Crypto: ciphers
-aes = "0.9"
-cipher = { version = "0.5", features = ["alloc", "block-padding"] }
+aes = "0.9.4"
+cipher = { version = "0.5.2", features = ["alloc", "block-padding"] }
 
 # OLE compound files (old Office .doc/.xls/.ppt)
-cfb = "0.16"
+cfb = "0.16.0"
+roxmltree = "0.21.2"
 
 # Memory-mapped files and fast byte search
-memchr = "2.8"
-memmap2 = "0.9"
+memchr = "2.8.3"
+memmap2 = "0.9.12"
+rustix = { version = "1.1.6", features = ["event", "pipe"] }
+signal-hook = "0.4.6"
 
 # Utils
-base64 = "0.23"
-
-[dev-dependencies]
-tempfile = "3.27"
+base64 = "0.23.1"
 
 [profile.release]
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "abort"
 strip = true
 
 [profile.dev]
 opt-level = 1
 
 [package.metadata.cargo-machete]
-# md-5 is used via `md5::Md5` in src/formats/pdf.rs; machete misses it due to the
+# md-5 is used via `md5::Md5` in src/formats/pdf/; machete misses it due to the
 # crate rename (crate `md-5` -> use `md5`). It is a real dependency, not unused.
 ignored = ["md-5"]
 
