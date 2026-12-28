@@ -17,6 +17,11 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
+# Superseded pushes/PR updates should not pile up macOS runner jobs.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   # ========== 第一阶段：检查（所有推送都运行）==========
 
@@ -64,20 +69,31 @@ jobs:
   security-audit:
     name: Security Audit
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
 
-      - name: Run security audit
-        uses: rustsec/audit-check@v2
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          tool: cargo-audit
+
+      - name: Run security audit
+        run: cargo audit
 
   # 测试
   test:
     name: Test - ${{ matrix.os }} / ${{ matrix.rust }}
     strategy:
+      # GitHub-hosted arm64 macOS (macos-latest) capacity shortages cancel jobs
+      # before they start; pin the Intel pool and avoid cancelling siblings.
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-15-intel]
         rust: [stable]
         include:
           - os: ubuntu-latest
@@ -172,12 +188,12 @@ jobs:
             nfpm_arch: armv7
             use-cross: true
 
-          # macOS
-          - os: macos-latest
+          # macOS (Intel pool avoids arm64 hosted-runner capacity cancellations)
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             name: macos-amd64
 
-          - os: macos-latest
+          - os: macos-15-intel
             target: aarch64-apple-darwin
             name: macos-arm64
 
@@ -238,7 +254,7 @@ jobs:
           # Keep the binary name stable (`password-cracking`) so package
           # manifests (Homebrew, AUR) and install.sh stay simple.
           tar -czf "${ARCHIVE_NAME}.tar.gz" password-cracking README.md LICENSE
-          if [[ "${{ matrix.os }}" == "macos-latest" ]]; then
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
             shasum -a 256 "${ARCHIVE_NAME}.tar.gz" > "${ARCHIVE_NAME}.tar.gz.sha256"
           else
             sha256sum "${ARCHIVE_NAME}.tar.gz" > "${ARCHIVE_NAME}.tar.gz.sha256"
