@@ -1,6 +1,7 @@
 use super::dictionary::{DictionaryOptions, WordRead};
-use super::{CandidateBatch, PasswordSource};
-use anyhow::{Context, Result};
+use super::{CandidateBatch, PasswordSource, WorkShard};
+use anyhow::{Context, Result, ensure};
+use memchr::memchr;
 use std::path::Path;
 use std::sync::{Arc, atomic::AtomicBool};
 
@@ -195,7 +196,7 @@ fn append_char(out: &mut Vec<u8>, character: char) {
 /// Streams independent mutations or an explicitly selected rule chain.
 pub struct RuleSource {
     inner: super::dictionary::DictionarySource,
-    rules: Vec<Rule>,
+    rules: Arc<[Rule]>,
     chain: bool,
     chain_digits: Option<u32>,
     chain_base: Vec<u8>,
@@ -231,7 +232,7 @@ impl RuleSource {
                 path,
                 DictionaryOptions { raw, dedup: false },
             )?,
-            rules,
+            rules: rules.into(),
             chain,
             chain_digits,
             chain_base: Vec::with_capacity(64),
@@ -255,7 +256,7 @@ impl RuleSource {
         if self.has_current && self.chain {
             self.chain_base.clear();
             self.chain_base.extend_from_slice(&self.current_word);
-            for rule in &self.rules {
+            for rule in self.rules.iter() {
                 if !matches!(rule, Rule::AppendDigits(_))
                     && rule.apply_into(&self.chain_base, &mut self.scratch)
                 {
@@ -431,6 +432,31 @@ impl PasswordSource for RuleSource {
         Ok(true)
     }
 
+    fn take_shard(&mut self, max: usize) -> Result<Option<WorkShard>> {
+        if self.has_current || self.exhausted || max == 0 {
+            return Ok(None);
+        }
+        let multiplier = usize::try_from(self.multiplier())
+            .unwrap_or(usize::MAX)
+            .max(1);
+        let words_budget = (max / multiplier).max(1);
+        let Some((mmap, start, end, raw)) = self
+            .inner
+            .take_mapped_slice(words_budget.saturating_mul(12))
+        else {
+            return Ok(None);
+        };
+        Ok(Some(WorkShard::DictRules {
+            mmap,
+            start,
+            end,
+            raw,
+            rules: Arc::clone(&self.rules),
+            chain: self.chain,
+            chain_digits: self.chain_digits,
+        }))
+    }
+
     fn estimated_total(&self) -> Option<u64> {
         self.inner.estimated_total()?.checked_mul(self.multiplier())
     }
@@ -476,11 +502,18 @@ impl PasswordSource for RuleSource {
             }
         }
         self.inner.restore(parts[0])?;
+        if stage == 0 && digit == 0 {
+            // Leave the word at the source frontier so sharded generation can
+            // resume immediately; the next fill_batch/take_shard reads it.
+            self.has_current = false;
+            self.exhausted = false;
+            self.word_start_ckpt = None;
+            self.rule_idx = 0;
+            self.digit = 0;
+            return Ok(());
+        }
         self.load_next_word(true)?;
-        anyhow::ensure!(
-            self.has_current || (stage == 0 && digit == 0),
-            "Hybrid checkpoint points past end of dictionary"
-        );
+        anyhow::ensure!(self.has_current, "Hybrid checkpoint points past end of dictionary");
         self.rule_idx = stage;
         self.digit = digit;
         Ok(())
@@ -502,6 +535,172 @@ impl PasswordSource for RuleSource {
     fn set_cancellation(&mut self, stop: Arc<AtomicBool>) {
         self.inner.set_cancellation(stop);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn execute_shard(
+    mmap: &[u8],
+    start: usize,
+    end: usize,
+    raw: bool,
+    rules: &[Rule],
+    chain: bool,
+    chain_digits: Option<u32>,
+    context: &super::ShardContext<'_>,
+    batch: &mut CandidateBatch,
+) -> Result<Option<Vec<u8>>> {
+    let (verifier, stop, global_attempts) = (context.verifier, context.stop, context.attempts);
+    ensure!(start <= end && end <= mmap.len(), "Invalid hybrid shard range");
+    ensure!(
+        start == 0 || mmap[start - 1] == b'\n',
+        "Hybrid shard does not begin on a line boundary"
+    );
+    ensure!(
+        end == mmap.len() || end == 0 || mmap[end - 1] == b'\n',
+        "Hybrid shard does not end on a line boundary"
+    );
+    let mut pos = start;
+    let data = &mmap[..end];
+    let mut scratch = Vec::with_capacity(128);
+    let mut chain_base = Vec::with_capacity(64);
+    let mut number = [0u8; 10];
+    batch.clear();
+    while pos < end && !stop.load(std::sync::atomic::Ordering::Relaxed) {
+        let rest = &data[pos..];
+        let n = memchr(b'\n', rest).unwrap_or(rest.len());
+        let line = super::dictionary::candidate_line(&rest[..n], raw, n < rest.len());
+        pos += n + usize::from(n < rest.len());
+        let Some(word) = line else { continue };
+        if let Some(hit) = push_candidate(batch, word, verifier, stop, global_attempts)? {
+            return Ok(Some(hit));
+        }
+        if chain {
+            chain_base.clear();
+            chain_base.extend_from_slice(word);
+            for rule in rules {
+                if !matches!(rule, Rule::AppendDigits(_))
+                    && rule.apply_into(&chain_base, &mut scratch)
+                {
+                    std::mem::swap(&mut chain_base, &mut scratch);
+                }
+            }
+            if chain_base != word
+                && let Some(hit) =
+                    push_candidate(batch, &chain_base, verifier, stop, global_attempts)?
+            {
+                return Ok(Some(hit));
+            }
+            if let Some(maximum) = chain_digits {
+                for digit in 0..=maximum {
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    let suffix = format_u32_ascii(digit, &mut number);
+                    if let Some(hit) = push_concat_candidate(
+                        batch,
+                        &chain_base,
+                        suffix,
+                        verifier,
+                        stop,
+                        global_attempts,
+                    )? {
+                        return Ok(Some(hit));
+                    }
+                }
+            }
+        } else {
+            for rule in rules {
+                match rule {
+                    Rule::AppendDigits(maximum) => {
+                        for digit in 0..=*maximum {
+                            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                                break;
+                            }
+                            let suffix = format_u32_ascii(digit, &mut number);
+                            if let Some(hit) = push_concat_candidate(
+                                batch,
+                                word,
+                                suffix,
+                                verifier,
+                                stop,
+                                global_attempts,
+                            )? {
+                                return Ok(Some(hit));
+                            }
+                        }
+                    }
+                    rule => {
+                        if rule.apply_into(word, &mut scratch)
+                            && let Some(hit) =
+                                push_candidate(batch, &scratch, verifier, stop, global_attempts)?
+                        {
+                            return Ok(Some(hit));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !stop.load(std::sync::atomic::Ordering::Relaxed)
+        && let Some(hit) =
+            super::dictionary::verify_and_clear_batch(batch, verifier, stop, global_attempts)?
+    {
+        return Ok(Some(hit));
+    }
+    batch.clear();
+    Ok(None)
+}
+
+fn push_candidate(
+    batch: &mut CandidateBatch,
+    candidate: &[u8],
+    verifier: &dyn crate::formats::PasswordVerifier,
+    stop: &std::sync::atomic::AtomicBool,
+    global_attempts: &std::sync::atomic::AtomicU64,
+) -> Result<Option<Vec<u8>>> {
+    if !batch.push(candidate) {
+        if let Some(hit) =
+            super::dictionary::verify_and_clear_batch(batch, verifier, stop, global_attempts)?
+        {
+            return Ok(Some(hit));
+        }
+        ensure!(batch.push(candidate), "Hybrid password exceeds the 4 GiB byte limit");
+    }
+    if batch.len() >= 4096
+        && let Some(hit) =
+            super::dictionary::verify_and_clear_batch(batch, verifier, stop, global_attempts)?
+    {
+        return Ok(Some(hit));
+    }
+    Ok(None)
+}
+
+fn push_concat_candidate(
+    batch: &mut CandidateBatch,
+    prefix: &[u8],
+    suffix: &[u8],
+    verifier: &dyn crate::formats::PasswordVerifier,
+    stop: &std::sync::atomic::AtomicBool,
+    global_attempts: &std::sync::atomic::AtomicU64,
+) -> Result<Option<Vec<u8>>> {
+    if !batch.push_concat(prefix, suffix) {
+        if let Some(hit) =
+            super::dictionary::verify_and_clear_batch(batch, verifier, stop, global_attempts)?
+        {
+            return Ok(Some(hit));
+        }
+        ensure!(
+            batch.push_concat(prefix, suffix),
+            "Hybrid password exceeds the 4 GiB byte limit"
+        );
+    }
+    if batch.len() >= 4096
+        && let Some(hit) =
+            super::dictionary::verify_and_clear_batch(batch, verifier, stop, global_attempts)?
+    {
+        return Ok(Some(hit));
+    }
+    Ok(None)
 }
 
 #[cfg(test)]

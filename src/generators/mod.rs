@@ -1,5 +1,6 @@
 use anyhow::Result;
 use memmap2::Mmap;
+use rules::Rule;
 use std::sync::Arc;
 
 pub mod brute_force;
@@ -177,6 +178,22 @@ pub enum WorkShard {
         end: usize,
         raw: bool,
     },
+    DictSliceDedup {
+        mmap: Arc<Mmap>,
+        start: usize,
+        end: usize,
+        raw: bool,
+        seen: dictionary::SharedSeen,
+    },
+    DictRules {
+        mmap: Arc<Mmap>,
+        start: usize,
+        end: usize,
+        raw: bool,
+        rules: Arc<[Rule]>,
+        chain: bool,
+        chain_digits: Option<u32>,
+    },
 }
 
 struct ShardContext<'a> {
@@ -247,7 +264,41 @@ impl WorkShard {
                 start,
                 end,
                 raw,
-            } => dictionary::execute_shard(&mmap, start, end, raw, &context, local_batch),
+            } => dictionary::execute_shard(&mmap, start, end, raw, None, &context, local_batch),
+            Self::DictSliceDedup {
+                mmap,
+                start,
+                end,
+                raw,
+                seen,
+            } => dictionary::execute_shard(
+                &mmap,
+                start,
+                end,
+                raw,
+                Some(seen.as_ref()),
+                &context,
+                local_batch,
+            ),
+            Self::DictRules {
+                mmap,
+                start,
+                end,
+                raw,
+                rules: rule_list,
+                chain,
+                chain_digits,
+            } => rules::execute_shard(
+                &mmap,
+                start,
+                end,
+                raw,
+                &rule_list,
+                chain,
+                chain_digits,
+                &context,
+                local_batch,
+            ),
         }
     }
 }

@@ -135,6 +135,89 @@ fn dictionary_batch_and_slice_paths_preserve_raw_candidates() {
 }
 
 #[test]
+fn deduplicated_dictionary_shards_match_batch_path() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), b"alpha\nbeta\nalpha\n# comment\n\ngamma\nbeta\n\xff\xfe\nalpha\n")
+        .unwrap();
+    let expected = vec![
+        b"alpha".to_vec(),
+        b"beta".to_vec(),
+        b"gamma".to_vec(),
+        b"\xff\xfe".to_vec(),
+    ];
+    for size in [1, 7, 257, 4096] {
+        for shards in [false, true] {
+            let source = dictionary::DictionarySource::with_options(
+                file.path(),
+                dictionary::DictionaryOptions {
+                    raw: false,
+                    dedup: true,
+                },
+            )
+            .unwrap();
+            assert_eq!(collect(Box::new(source), size, shards), expected);
+        }
+    }
+}
+
+#[test]
+fn hybrid_batch_and_shard_paths_match() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), b"alpha\n# comment\n\nbeta\r\nGamma\n\xff\xfe\nsecret\n").unwrap();
+    let cases: [(&[rules::Rule], bool, bool); 5] = [
+        (&[rules::Rule::Capitalize, rules::Rule::L33t], false, false),
+        (&[rules::Rule::Upper, rules::Rule::AppendDigits(2)], false, false),
+        (&[rules::Rule::Reverse, rules::Rule::Duplicate], true, true),
+        (&[rules::Rule::Capitalize, rules::Rule::AppendDigits(3)], true, true),
+        (&[rules::Rule::ToggleCase], false, false),
+    ];
+    for (rules, raw, chain) in cases {
+        let expected = collect(
+            Box::new(
+                rules::RuleSource::new_with_options(file.path(), rules.to_vec(), raw, chain)
+                    .unwrap(),
+            ),
+            1000,
+            false,
+        );
+        for size in [1, 7, 32, 257, 4096] {
+            assert_eq!(
+                collect(
+                    Box::new(
+                        rules::RuleSource::new_with_options(
+                            file.path(),
+                            rules.to_vec(),
+                            raw,
+                            chain
+                        )
+                        .unwrap()
+                    ),
+                    size,
+                    true
+                ),
+                expected
+            );
+            assert_eq!(
+                collect(
+                    Box::new(
+                        rules::RuleSource::new_with_options(
+                            file.path(),
+                            rules.to_vec(),
+                            raw,
+                            chain
+                        )
+                        .unwrap()
+                    ),
+                    size,
+                    false
+                ),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
 fn unicode_mutations_keep_valid_utf8_and_binary_reverse_is_lossless() {
     assert_eq!(rules::Rule::Reverse.apply("密码😀".as_bytes()).unwrap(), "😀码密".as_bytes());
     assert_eq!(rules::Rule::Upper.apply("été".as_bytes()).unwrap(), "ÉTÉ".as_bytes());

@@ -286,12 +286,82 @@ impl OfficeVerifier {
         key_len
     }
 
-    /// Verify the password; returns `None` if aborted early via `stop`.
-    fn verify_password(&self, password: &[u8], stop: Option<&AtomicBool>) -> Option<bool> {
-        let mut h_buf = [0u8; 64];
-        let h_len = self.derive_hash_into(password, &mut h_buf, stop)?;
-        let h = &h_buf[..h_len];
+    /// Derive the iterated hash for four candidates in lockstep so independent
+    /// hash chains fill the CPU pipeline instead of stalling on one candidate.
+    ///
+    /// Returns `None` if `stop` became `true` mid-spin.
+    fn derive_hash_into_4(
+        &self,
+        passwords: &[&[u8]; 4],
+        outs: &mut [[u8; 64]; 4],
+        stop: Option<&AtomicBool>,
+    ) -> Option<usize> {
+        let mut h_len = 0;
+        for lane in 0..4 {
+            h_len = self.enc.hash_algorithm.hash_salt_and_utf16le(
+                &self.enc.salt,
+                passwords[lane],
+                &mut outs[lane],
+            );
+        }
+        if self.enc.spin_count == 0 {
+            return Some(h_len);
+        }
 
+        let spin_count = self.enc.spin_count;
+        macro_rules! spin_blocks4 {
+            ($block_len:literal, $digest_len:literal, $len_pos:literal, $bit_len:expr, $iv:ident, $compress:path, $words:literal) => {{
+                let mut blocks = [[0u8; $block_len]; 4];
+                for lane in 0..4 {
+                    let block = &mut blocks[lane];
+                    block[4..4 + $digest_len].copy_from_slice(&outs[lane][..$digest_len]);
+                    block[4 + $digest_len] = 0x80;
+                    block[$len_pos..$block_len].copy_from_slice(&$bit_len.to_be_bytes());
+                }
+                let word_size = $digest_len / $words;
+                for i in 0..spin_count {
+                    if let Some(flag) = stop
+                        && (i & 4095) == 0
+                        && flag.load(Ordering::Relaxed)
+                    {
+                        return None;
+                    }
+                    let counter = i.to_le_bytes();
+                    for block in &mut blocks {
+                        block[0..4].copy_from_slice(&counter);
+                        let mut state = $iv;
+                        $compress(&mut state, core::slice::from_ref(block));
+                        for (idx, w) in state[..$words].iter().enumerate() {
+                            let start = 4 + idx * word_size;
+                            block[start..start + word_size].copy_from_slice(&w.to_be_bytes());
+                        }
+                    }
+                }
+                for lane in 0..4 {
+                    outs[lane][..$digest_len].copy_from_slice(&blocks[lane][4..4 + $digest_len]);
+                }
+            }};
+        }
+
+        match self.enc.hash_algorithm {
+            HashAlgorithm::Sha1 => {
+                spin_blocks4!(64, 20, 56, 24u64 * 8, SHA1_IV, sha1::block_api::compress, 5)
+            }
+            HashAlgorithm::Sha256 => {
+                spin_blocks4!(64, 32, 56, 36u64 * 8, SHA256_IV, sha2::block_api::compress256, 8)
+            }
+            HashAlgorithm::Sha384 => {
+                spin_blocks4!(128, 48, 112, 52u128 * 8, SHA384_IV, sha2::block_api::compress512, 6)
+            }
+            HashAlgorithm::Sha512 => {
+                spin_blocks4!(128, 64, 112, 68u128 * 8, SHA512_IV, sha2::block_api::compress512, 8)
+            }
+        }
+        Some(h_len)
+    }
+
+    /// Finish verification from a derived password hash.
+    fn verify_hash(&self, h: &[u8]) -> Option<bool> {
         let mut key1 = [0u8; 32];
         let mut key2 = [0u8; 32];
         let k1_len = self.derive_key_into(h, &BLK_KEY_VERIFIER_HASH_INPUT, &mut key1);
@@ -332,6 +402,58 @@ impl OfficeVerifier {
         let hash_size = self.enc.hash_size.min(vh_len).min(stored_hash.len());
         Some(verifier_hash[..hash_size] == stored_hash[..hash_size])
     }
+
+    /// Verify the password; returns `None` if aborted early via `stop`.
+    fn verify_password(&self, password: &[u8], stop: Option<&AtomicBool>) -> Option<bool> {
+        let mut h_buf = [0u8; 64];
+        let h_len = self.derive_hash_into(password, &mut h_buf, stop)?;
+        self.verify_hash(&h_buf[..h_len])
+    }
+
+    /// Verify up to four candidates, interleaving their hash spin loops.
+    ///
+    /// Returns the matching lane (if any) and the number of candidates fully
+    /// checked before stopping. A partial count without a match is only
+    /// returned when `stop` became `true`.
+    fn verify_group(&self, passwords: &[&[u8]], stop: &AtomicBool) -> Result<(Option<usize>, u64)> {
+        if passwords.len() == 4 {
+            if stop.load(Ordering::Relaxed) {
+                return Ok((None, 0));
+            }
+            let pws = [passwords[0], passwords[1], passwords[2], passwords[3]];
+            let mut outs = [[0u8; 64]; 4];
+            let Some(h_len) = self.derive_hash_into_4(&pws, &mut outs, Some(stop)) else {
+                return Ok((None, 0));
+            };
+            let mut attempts = 0u64;
+            for (lane, out) in outs.iter().enumerate() {
+                if stop.load(Ordering::Relaxed) {
+                    return Ok((None, attempts));
+                }
+                attempts += 1;
+                match self.verify_hash(&out[..h_len]) {
+                    Some(true) => return Ok((Some(lane), attempts)),
+                    Some(false) => {}
+                    None => bail!("Invalid Office verification parameters"),
+                }
+            }
+            return Ok((None, attempts));
+        }
+
+        let mut attempts = 0u64;
+        for (lane, pw) in passwords.iter().enumerate() {
+            if stop.load(Ordering::Relaxed) {
+                return Ok((None, attempts));
+            }
+            match self.verify_password(pw, Some(stop)) {
+                Some(true) => return Ok((Some(lane), attempts + 1)),
+                Some(false) => attempts += 1,
+                None if stop.load(Ordering::Relaxed) => return Ok((None, attempts)),
+                None => bail!("Invalid Office verification parameters"),
+            }
+        }
+        Ok((None, attempts))
+    }
 }
 
 impl PasswordVerifier for OfficeVerifier {
@@ -341,15 +463,44 @@ impl PasswordVerifier for OfficeVerifier {
     }
 
     fn verify_batch(&self, batch: &CandidateBatch, stop: &AtomicBool) -> Result<BatchCheckResult> {
+        let total = batch.len();
         let mut attempts = 0u64;
-        for (idx, pw) in batch.iter().enumerate() {
+        let mut i = 0usize;
+        while i + 4 <= total {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
+            let pws = [
+                batch.get(i).unwrap(),
+                batch.get(i + 1).unwrap(),
+                batch.get(i + 2).unwrap(),
+                batch.get(i + 3).unwrap(),
+            ];
+            let (matched, checked) = self.verify_group(&pws, stop)?;
+            attempts += checked;
+            if let Some(lane) = matched {
+                return Ok(BatchCheckResult {
+                    matched: Some(i + lane),
+                    attempts,
+                });
+            }
+            if checked < 4 {
+                return Ok(BatchCheckResult {
+                    matched: None,
+                    attempts,
+                });
+            }
+            i += 4;
+        }
+        while i < total {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let pw = batch.get(i).unwrap();
             match self.verify_password(pw, Some(stop)) {
                 Some(true) => {
                     return Ok(BatchCheckResult {
-                        matched: Some(idx),
+                        matched: Some(i),
                         attempts: attempts + 1,
                     });
                 }
@@ -357,6 +508,7 @@ impl PasswordVerifier for OfficeVerifier {
                 None if stop.load(Ordering::Relaxed) => break,
                 None => bail!("Invalid Office verification parameters"),
             }
+            i += 1;
         }
         Ok(BatchCheckResult {
             matched: None,
@@ -370,17 +522,51 @@ impl PasswordVerifier for OfficeVerifier {
         last_bytes: &[u8],
         stop: &AtomicBool,
     ) -> Result<BatchCheckResult> {
-        let mut pbuf = PrefixBuf::new(prefix);
+        let n = last_bytes.len();
         let mut attempts = 0u64;
-        for (idx, &b) in last_bytes.iter().enumerate() {
+        let mut i = 0usize;
+        let mut cands: [Vec<u8>; 4] = std::array::from_fn(|_| Vec::with_capacity(prefix.len() + 1));
+        while i + 4 <= n {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            let cand = pbuf.with_last(b);
+            for (lane, cand) in cands.iter_mut().enumerate() {
+                cand.clear();
+                cand.extend_from_slice(prefix);
+                cand.push(last_bytes[i + lane]);
+            }
+            let pws = [
+                cands[0].as_slice(),
+                cands[1].as_slice(),
+                cands[2].as_slice(),
+                cands[3].as_slice(),
+            ];
+            let (matched, checked) = self.verify_group(&pws, stop)?;
+            attempts += checked;
+            if let Some(lane) = matched {
+                return Ok(BatchCheckResult {
+                    matched: Some(i + lane),
+                    attempts,
+                });
+            }
+            if checked < 4 {
+                return Ok(BatchCheckResult {
+                    matched: None,
+                    attempts,
+                });
+            }
+            i += 4;
+        }
+        let mut pbuf = PrefixBuf::new(prefix);
+        while i < n {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let cand = pbuf.with_last(last_bytes[i]);
             match self.verify_password(cand, Some(stop)) {
                 Some(true) => {
                     return Ok(BatchCheckResult {
-                        matched: Some(idx),
+                        matched: Some(i),
                         attempts: attempts + 1,
                     });
                 }
@@ -388,6 +574,7 @@ impl PasswordVerifier for OfficeVerifier {
                 None if stop.load(Ordering::Relaxed) => break,
                 None => bail!("Invalid Office verification parameters"),
             }
+            i += 1;
         }
         Ok(BatchCheckResult {
             matched: None,
@@ -809,6 +996,58 @@ mod tests {
         assert_eq!(key.attribute("spinCount"), Some("100000"));
         assert_eq!(key.attribute("keyBits"), Some("256"));
         assert_eq!(key.attribute("Bits"), None);
+    }
+
+    #[test]
+    fn batch_interleaving_matches_scalar_and_tracks_attempts() {
+        let xml = reference_xml(HashAlgorithm::Sha512, 256, 16);
+        let verifier = OfficeVerifier {
+            enc: parse_agile_xml(&xml).unwrap(),
+        };
+        let stop = AtomicBool::new(false);
+        let mut batch = CandidateBatch::new();
+        for pw in [
+            b"wrong1".as_slice(),
+            b"wrong2",
+            "密码42".as_bytes(),
+            b"wrong4",
+        ] {
+            batch.push(pw);
+        }
+        let result = verifier.verify_batch(&batch, &stop).unwrap();
+        assert_eq!(result.matched, Some(2));
+        assert_eq!(result.attempts, 3);
+
+        let mut wrong = CandidateBatch::new();
+        for pw in [b"a".as_slice(), b"b", b"c", b"d", b"e"] {
+            wrong.push(pw);
+        }
+        let result = verifier.verify_batch(&wrong, &stop).unwrap();
+        assert_eq!(result.matched, None);
+        assert_eq!(result.attempts, 5);
+
+        let result = verifier
+            .verify_prefix_group("密码4".as_bytes(), b"x2y", &stop)
+            .unwrap();
+        assert_eq!(result.matched, Some(1));
+        assert_eq!(result.attempts, 2);
+
+        let result = verifier
+            .verify_prefix_group("密码4".as_bytes(), b"ab2x", &stop)
+            .unwrap();
+        assert_eq!(result.matched, Some(2));
+        assert_eq!(result.attempts, 3);
+
+        let result = verifier
+            .verify_prefix_group("密码4".as_bytes(), b"abcd2x", &stop)
+            .unwrap();
+        assert_eq!(result.matched, Some(4));
+        assert_eq!(result.attempts, 5);
+
+        let cancelled = AtomicBool::new(true);
+        let result = verifier.verify_batch(&batch, &cancelled).unwrap();
+        assert_eq!(result.matched, None);
+        assert_eq!(result.attempts, 0);
     }
 
     #[test]

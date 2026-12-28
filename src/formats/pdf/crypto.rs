@@ -537,6 +537,330 @@ pub(super) fn algorithm_2b_with_work(
     out
 }
 
+const SHA256_IV: [u32; 8] = [
+    0x6A09_E667,
+    0xBB67_AE85,
+    0x3C6E_F372,
+    0xA54F_F53A,
+    0x510E_527F,
+    0x9B05_688C,
+    0x1F83_D9AB,
+    0x5BE0_CD19,
+];
+const SHA384_IV: [u64; 8] = [
+    0xCBBB_9D5D_C105_9ED8,
+    0x629A_292A_367C_D507,
+    0x9159_015A_3070_DD17,
+    0x152F_ECD8_F70E_5939,
+    0x6733_2667_FFC0_0B31,
+    0x8EB4_4A87_6858_1511,
+    0xDB0C_2E0D_64F9_8FA7,
+    0x47B5_481D_BEFA_4FA4,
+];
+const SHA512_IV: [u64; 8] = [
+    0x6A09_E667_F3BC_C908,
+    0xBB67_AE85_84CA_A73B,
+    0x3C6E_F372_FE94_F82B,
+    0xA54F_F53A_5F1D_36F1,
+    0x510E_527F_ADE6_82D1,
+    0x9B05_688C_2B3E_6C1F,
+    0x1F83_D9AB_FB41_BD6B,
+    0x5BE0_CD19_137E_2179,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sha2Alg {
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+impl Sha2Alg {
+    #[inline]
+    const fn block_len(self) -> usize {
+        match self {
+            Self::Sha256 => 64,
+            Self::Sha384 | Self::Sha512 => 128,
+        }
+    }
+
+    #[inline]
+    const fn digest_len(self) -> usize {
+        match self {
+            Self::Sha256 => 32,
+            Self::Sha384 => 48,
+            Self::Sha512 => 64,
+        }
+    }
+
+    #[inline]
+    const fn len_field(self) -> usize {
+        match self {
+            Self::Sha256 => 8,
+            Self::Sha384 | Self::Sha512 => 16,
+        }
+    }
+}
+
+enum Sha2State {
+    Sha256([u32; 8]),
+    Sha384([u64; 8]),
+    Sha512([u64; 8]),
+}
+
+impl Sha2State {
+    fn new(alg: Sha2Alg) -> Self {
+        match alg {
+            Sha2Alg::Sha256 => Self::Sha256(SHA256_IV),
+            Sha2Alg::Sha384 => Self::Sha384(SHA384_IV),
+            Sha2Alg::Sha512 => Self::Sha512(SHA512_IV),
+        }
+    }
+
+    #[inline]
+    fn compress(&mut self, block: &[u8]) {
+        match self {
+            Self::Sha256(state) => {
+                let block: &[u8; 64] = block.try_into().expect("SHA-256 block size");
+                sha2::block_api::compress256(state, core::slice::from_ref(block));
+            }
+            Self::Sha384(state) | Self::Sha512(state) => {
+                let block: &[u8; 128] = block.try_into().expect("SHA-512 block size");
+                sha2::block_api::compress512(state, core::slice::from_ref(block));
+            }
+        }
+    }
+
+    fn write_digest(&self, out: &mut [u8; 64]) -> usize {
+        match self {
+            Self::Sha256(state) => {
+                for (i, word) in state.iter().enumerate() {
+                    out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+                }
+                32
+            }
+            Self::Sha384(state) => {
+                for (i, word) in state[..6].iter().enumerate() {
+                    out[i * 8..i * 8 + 8].copy_from_slice(&word.to_be_bytes());
+                }
+                48
+            }
+            Self::Sha512(state) => {
+                for (i, word) in state.iter().enumerate() {
+                    out[i * 8..i * 8 + 8].copy_from_slice(&word.to_be_bytes());
+                }
+                64
+            }
+        }
+    }
+}
+
+fn write_sha2_bit_len(alg: Sha2Alg, data_len: usize, block: &mut [u8]) {
+    let bs = block.len();
+    let bits = (data_len as u128) * 8;
+    match alg {
+        Sha2Alg::Sha256 => block[bs - 8..].copy_from_slice(&(bits as u64).to_be_bytes()),
+        Sha2Alg::Sha384 | Sha2Alg::Sha512 => block[bs - 16..].copy_from_slice(&bits.to_be_bytes()),
+    }
+}
+
+/// Hash up to four slices with independent SHA-2 states, interleaving block
+/// compression across lanes to hide the serial hash dependency latency.
+fn hash_lanes_4(data: [&[u8]; 4], algs: [Option<Sha2Alg>; 4]) -> [[u8; 64]; 4] {
+    let mut states: [Option<Sha2State>; 4] = std::array::from_fn(|i| algs[i].map(Sha2State::new));
+    let mut total_blocks = [0usize; 4];
+    for i in 0..4 {
+        let Some(alg) = algs[i] else { continue };
+        let bs = alg.block_len();
+        let full = data[i].len() / bs;
+        let rem = data[i].len() % bs;
+        total_blocks[i] = if rem == 0 || rem + 1 + alg.len_field() <= bs {
+            full + 1
+        } else {
+            full + 2
+        };
+    }
+    let max_blocks = total_blocks.iter().copied().max().unwrap_or(0);
+    for block_idx in 0..max_blocks {
+        for lane in 0..4 {
+            let Some(alg) = algs[lane] else { continue };
+            if block_idx >= total_blocks[lane] {
+                continue;
+            }
+            let bs = alg.block_len();
+            let full = data[lane].len() / bs;
+            let rem = data[lane].len() % bs;
+            let state = states[lane].as_mut().expect("active lane state");
+            if block_idx < full {
+                state.compress(&data[lane][block_idx * bs..(block_idx + 1) * bs]);
+                continue;
+            }
+            let len_field = alg.len_field();
+            let mut pad = [0u8; 128];
+            if rem == 0 {
+                pad[0] = 0x80;
+                write_sha2_bit_len(alg, data[lane].len(), &mut pad[..bs]);
+                state.compress(&pad[..bs]);
+            } else if rem + 1 + len_field <= bs {
+                pad[..rem].copy_from_slice(&data[lane][full * bs..]);
+                pad[rem] = 0x80;
+                write_sha2_bit_len(alg, data[lane].len(), &mut pad[..bs]);
+                state.compress(&pad[..bs]);
+            } else if block_idx == full {
+                pad[..rem].copy_from_slice(&data[lane][full * bs..]);
+                pad[rem] = 0x80;
+                state.compress(&pad[..bs]);
+            } else {
+                write_sha2_bit_len(alg, data[lane].len(), &mut pad[..bs]);
+                state.compress(&pad[..bs]);
+            }
+        }
+    }
+    let mut out = [[0u8; 64]; 4];
+    for lane in 0..4 {
+        if let Some(state) = &states[lane] {
+            state.write_digest(&mut out[lane]);
+        }
+    }
+    out
+}
+
+/// Up to four PDF 2.0 Algorithm 2.B lanes. Each lane keeps its own 16 KiB work
+/// buffer and advances one round at a time; SHA-2 compression is interleaved
+/// across lanes at block granularity. Only the first `lanes` entries of
+/// `passwords` and `outputs` are used.
+pub(super) fn algorithm_2b_batch(
+    passwords: [&[u8]; 4],
+    lanes: usize,
+    salt: &[u8],
+    udata: &[u8],
+    works: &mut [[u8; 16384]; 4],
+) -> [[u8; 32]; 4] {
+    let udata = &udata[..udata.len().min(48)];
+    let passwords = passwords.map(|p| &p[..p.len().min(127)]);
+    let mut k_buf = [[0u8; 64]; 4];
+    let mut k_len = [0usize; 4];
+    let mut rounds = [0usize; 4];
+    let mut outputs = [[0u8; 32]; 4];
+    let mut done = [true; 4];
+    let mut active = lanes;
+
+    for lane in 0..lanes {
+        done[lane] = false;
+        let mut h = Sha256::new();
+        h.update(passwords[lane]);
+        h.update(salt);
+        h.update(udata);
+        let digest: [u8; 32] = h.finalize().into();
+        k_buf[lane][..32].copy_from_slice(&digest);
+        k_len[lane] = 32;
+    }
+
+    let mut units = [[0u8; 256]; 4];
+    let mut unit_offsets = [0usize; 4];
+    let mut ciphers: [Option<aes::Aes128Enc>; 4] = std::array::from_fn(|_| None);
+    while active > 0 {
+        let mut algs = [None; 4];
+        let mut filled_len = [0usize; 4];
+        let mut prev = [[0u8; 16]; 4];
+        for lane in 0..4 {
+            if done[lane] {
+                continue;
+            }
+            let pwd = passwords[lane];
+            let pwd_len = pwd.len();
+            let unit_len = pwd_len + k_len[lane] + udata.len();
+            let unit = &mut units[lane];
+            unit[..pwd_len].copy_from_slice(pwd);
+            unit[pwd_len..pwd_len + k_len[lane]].copy_from_slice(&k_buf[lane][..k_len[lane]]);
+            unit[pwd_len + k_len[lane]..unit_len].copy_from_slice(udata);
+            ciphers[lane] = Some(
+                aes::Aes128Enc::new_from_slice(&k_buf[lane][..16]).expect("16-byte AES-128 key"),
+            );
+            prev[lane].copy_from_slice(&k_buf[lane][16..32]);
+            unit_offsets[lane] = 0;
+            filled_len[lane] = unit_len * 64;
+        }
+
+        // Interleave AES-128-CBC blocks across all active lanes. Ciphertext is
+        // written directly over the repeating unit, avoiding a 64x copy pass.
+        let max_blocks = filled_len.iter().map(|&len| len / 16).max().unwrap_or(0);
+        for block_idx in 0..max_blocks {
+            for lane in 0..4 {
+                let blocks = filled_len[lane] / 16;
+                if block_idx >= blocks {
+                    continue;
+                }
+                let unit_len = passwords[lane].len() + k_len[lane] + udata.len();
+                let unit = &units[lane][..unit_len];
+                let offset = unit_offsets[lane];
+                let first = (unit_len - offset).min(16);
+                let mut block = [0u8; 16];
+                block[..first].copy_from_slice(&unit[offset..offset + first]);
+                if first < 16 {
+                    block[first..].copy_from_slice(&unit[..16 - first]);
+                }
+                let next_offset = offset + 16;
+                unit_offsets[lane] = if next_offset >= unit_len {
+                    next_offset - unit_len
+                } else {
+                    next_offset
+                };
+                for (dst, &prev_byte) in block.iter_mut().zip(prev[lane].iter()) {
+                    *dst ^= prev_byte;
+                }
+                let mut cipher_block = cipher::Block::<aes::Aes128Enc>::default();
+                cipher_block.copy_from_slice(&block);
+                ciphers[lane]
+                    .as_ref()
+                    .expect("active AES cipher")
+                    .encrypt_block(&mut cipher_block);
+                let dst = block_idx * 16;
+                works[lane][dst..dst + 16].copy_from_slice(&cipher_block);
+                prev[lane].copy_from_slice(&cipher_block);
+            }
+        }
+
+        for lane in 0..4 {
+            if done[lane] {
+                continue;
+            }
+            let sum: u32 = works[lane][..16].iter().map(|&b| b as u32).sum();
+            algs[lane] = Some(match sum % 3 {
+                0 => Sha2Alg::Sha256,
+                1 => Sha2Alg::Sha384,
+                _ => Sha2Alg::Sha512,
+            });
+        }
+
+        let digests = {
+            let data = [
+                &works[0][..filled_len[0]],
+                &works[1][..filled_len[1]],
+                &works[2][..filled_len[2]],
+                &works[3][..filled_len[3]],
+            ];
+            hash_lanes_4(data, algs)
+        };
+
+        for lane in 0..4 {
+            let Some(alg) = algs[lane] else { continue };
+            let dlen = alg.digest_len();
+            k_buf[lane][..dlen].copy_from_slice(&digests[lane][..dlen]);
+            k_len[lane] = dlen;
+            rounds[lane] += 1;
+            let last = works[lane][filled_len[lane] - 1] as usize;
+            if rounds[lane] >= 64 && last <= rounds[lane] - 32 {
+                outputs[lane].copy_from_slice(&k_buf[lane][..32]);
+                done[lane] = true;
+                active -= 1;
+            }
+        }
+    }
+
+    outputs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -611,6 +935,87 @@ mod tests {
         ];
         let got = algorithm_2b(b"92eo", &salt, &[]);
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn hash_lanes_4_matches_standard_digests() {
+        let data0 = vec![0x5au8; 2304];
+        let data1 = vec![0x33u8; 128];
+        let data2 = vec![0x77u8; 64];
+        let data3: Vec<u8> = (0..5000).map(|i| (i % 251) as u8).collect();
+        let cases = [
+            [
+                Sha2Alg::Sha256,
+                Sha2Alg::Sha384,
+                Sha2Alg::Sha512,
+                Sha2Alg::Sha256,
+            ],
+            [
+                Sha2Alg::Sha512,
+                Sha2Alg::Sha256,
+                Sha2Alg::Sha384,
+                Sha2Alg::Sha512,
+            ],
+            [
+                Sha2Alg::Sha384,
+                Sha2Alg::Sha384,
+                Sha2Alg::Sha256,
+                Sha2Alg::Sha512,
+            ],
+        ];
+        for algs in cases {
+            let data: [&[u8]; 4] = [&data0, &data1, &data2, &data3];
+            let got =
+                hash_lanes_4(data, [Some(algs[0]), Some(algs[1]), Some(algs[2]), Some(algs[3])]);
+            for lane in 0..4 {
+                let expected: Vec<u8> = match algs[lane] {
+                    Sha2Alg::Sha256 => Sha256::digest(data[lane]).to_vec(),
+                    Sha2Alg::Sha384 => Sha384::digest(data[lane]).to_vec(),
+                    Sha2Alg::Sha512 => Sha512::digest(data[lane]).to_vec(),
+                };
+                assert_eq!(&got[lane][..expected.len()], expected.as_slice(), "lane {lane}");
+            }
+        }
+        for len in [0usize, 1, 55, 56, 63, 64, 65, 111, 112, 127, 128, 129] {
+            let data = vec![0xa5u8; len];
+            for alg in [Sha2Alg::Sha256, Sha2Alg::Sha384, Sha2Alg::Sha512] {
+                let refs: [&[u8]; 4] = [&data, &data, &data, &data];
+                let got = hash_lanes_4(refs, [Some(alg), Some(alg), Some(alg), Some(alg)]);
+                let expected: Vec<u8> = match alg {
+                    Sha2Alg::Sha256 => Sha256::digest(&data).to_vec(),
+                    Sha2Alg::Sha384 => Sha384::digest(&data).to_vec(),
+                    Sha2Alg::Sha512 => Sha512::digest(&data).to_vec(),
+                };
+                for sampled in &got {
+                    assert_eq!(&sampled[..expected.len()], expected.as_slice(), "len {len}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn algorithm_2b_4_matches_scalar() {
+        let passwords: [&[u8]; 4] = [b"", b"92eo", b"a-longer-password", &[0xff, 0x00, b'x']];
+        let salt = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let udata = [9u8; 48];
+        for (salt, udata) in [
+            (&salt[..], &[][..]),
+            (&[0xe5, 0xba, 0xd2, 0x1d, 0x84, 0x2e, 0x3e, 0x2f][..], &udata[..]),
+        ] {
+            let mut works = Box::new([[0u8; 16384]; 4]);
+            let got = algorithm_2b_batch(passwords, 4, salt, udata, &mut works);
+            for lane in 0..4 {
+                let expected = algorithm_2b(passwords[lane], salt, udata);
+                assert_eq!(got[lane], expected, "lane {lane}");
+            }
+            for lanes in 1..=3 {
+                let got = algorithm_2b_batch(passwords, lanes, salt, udata, &mut works);
+                for lane in 0..lanes {
+                    let expected = algorithm_2b(passwords[lane], salt, udata);
+                    assert_eq!(got[lane], expected, "lanes {lanes} lane {lane}");
+                }
+            }
+        }
     }
 
     #[test]

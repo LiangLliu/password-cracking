@@ -37,6 +37,7 @@ pub(super) struct ZipCryptoCheck {
 }
 
 /// Parameters extracted from a WinZip AES encrypted entry for quick verification.
+#[derive(Clone, Copy)]
 pub(super) struct AesCheckParams {
     pub(super) salt: [u8; 16],
     pub(super) salt_len: usize,
@@ -316,6 +317,79 @@ pub(super) fn aes_quick_check_4(
     m0 | (m1 << 1) | (m2 << 2) | (m3 << 3)
 }
 
+/// 8-way interleaved PBKDF2-HMAC-SHA1 verification. Larger batches keep the
+/// hardware SHA-1 pipeline busy when four lanes are not enough to hide latency.
+pub(super) fn aes_quick_check_8(passwords: [&[u8]; 8], params: &AesCheckParams) -> u8 {
+    let mut ipad = [[0u32; 5]; 8];
+    let mut opad = [[0u32; 5]; 8];
+    for lane in 0..8 {
+        let (ip, op) = hmac_sha1_states(passwords[lane]);
+        ipad[lane] = ip;
+        opad[lane] = op;
+    }
+
+    let mut inner = [[0u8; 64]; 8];
+    let mut outer = [[0u8; 64]; 8];
+    for lane in 0..8 {
+        inner[lane][20] = 0x80;
+        inner[lane][56..64].copy_from_slice(&(672u64).to_be_bytes());
+        outer[lane][20] = 0x80;
+        outer[lane][56..64].copy_from_slice(&(672u64).to_be_bytes());
+    }
+
+    let mut inner_1 = [0u8; 64];
+    inner_1[..params.salt_len].copy_from_slice(&params.salt[..params.salt_len]);
+    inner_1[params.salt_len..params.salt_len + 4]
+        .copy_from_slice(&params.block_index.to_be_bytes());
+    let msg_len = params.salt_len + 4;
+    inner_1[msg_len] = 0x80;
+    let bit_len_1 = ((64 + msg_len) as u64) * 8;
+    inner_1[56..64].copy_from_slice(&bit_len_1.to_be_bytes());
+
+    let mut u_states = [[0u32; 5]; 8];
+    let mut t_states = [[0u32; 5]; 8];
+    for lane in 0..8 {
+        let mut h = ipad[lane];
+        sha1::block_api::compress(&mut h, &[inner_1]);
+        write_u32x5_be(&h, &mut outer[lane][..20]);
+        let mut us = opad[lane];
+        sha1::block_api::compress(&mut us, &[outer[lane]]);
+        u_states[lane] = us;
+        t_states[lane] = us;
+    }
+
+    for _ in 1..1000 {
+        for lane in 0..8 {
+            write_u32x5_be(&u_states[lane], &mut inner[lane][..20]);
+        }
+        for lane in 0..8 {
+            let mut h = ipad[lane];
+            sha1::block_api::compress(&mut h, &[inner[lane]]);
+            write_u32x5_be(&h, &mut outer[lane][..20]);
+        }
+        for lane in 0..8 {
+            let mut us = opad[lane];
+            sha1::block_api::compress(&mut us, &[outer[lane]]);
+            u_states[lane] = us;
+        }
+        for lane in 0..8 {
+            for k in 0..5 {
+                t_states[lane][k] ^= u_states[lane][k];
+            }
+        }
+    }
+
+    let mut mask = 0u8;
+    let mut block = [0u8; 20];
+    for (lane, t_state) in t_states.iter().enumerate() {
+        write_u32x5_be(t_state, &mut block);
+        if block[params.verify_offset..params.verify_offset + 2] == params.expected_verify {
+            mask |= 1 << lane;
+        }
+    }
+    mask
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,6 +493,11 @@ mod tests {
                 let mut wrong = params;
                 wrong.expected_verify[0] ^= 0xff;
                 assert!(!aes_quick_check_single(pw, &wrong));
+                for lane in 0..8 {
+                    let mut lanes = [b"wrong".as_slice(); 8];
+                    lanes[lane] = pw;
+                    assert_eq!(aes_quick_check_8(lanes, &params), 1 << lane);
+                }
             }
         }
     }

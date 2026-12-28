@@ -4,7 +4,8 @@ use super::{BatchCheckResult, PasswordVerifier, PrefixBuf};
 use crate::generators::CandidateBatch;
 use anyhow::{Context, Result};
 use crypto::{
-    AesCheckParams, ZipCryptoCheck, ZipCryptoKeys, aes_quick_check_4, aes_quick_check_single,
+    AesCheckParams, ZipCryptoCheck, ZipCryptoKeys, aes_quick_check_4, aes_quick_check_8,
+    aes_quick_check_single,
 };
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
@@ -488,6 +489,40 @@ impl PasswordVerifier for ZipVerifier {
 
         if let Some(params) = &self.aes_check {
             let mut i = 0usize;
+            while i + 8 <= len {
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(BatchCheckResult {
+                        matched: None,
+                        attempts,
+                    });
+                }
+                let p = [
+                    batch.get(i).unwrap(),
+                    batch.get(i + 1).unwrap(),
+                    batch.get(i + 2).unwrap(),
+                    batch.get(i + 3).unwrap(),
+                    batch.get(i + 4).unwrap(),
+                    batch.get(i + 5).unwrap(),
+                    batch.get(i + 6).unwrap(),
+                    batch.get(i + 7).unwrap(),
+                ];
+                let mask = aes_quick_check_8(p, params);
+                if mask == 0 {
+                    attempts += 8;
+                    i += 8;
+                    continue;
+                }
+                for (lane, &cand) in p.iter().enumerate() {
+                    attempts += 1;
+                    if (mask & (1 << lane)) != 0 && self.verify_with_stop(cand, Some(stop))? {
+                        return Ok(BatchCheckResult {
+                            matched: Some(i + lane),
+                            attempts,
+                        });
+                    }
+                }
+                i += 8;
+            }
             while i + 4 <= len {
                 if stop.load(Ordering::Relaxed) {
                     return Ok(BatchCheckResult {
@@ -648,20 +683,47 @@ impl PasswordVerifier for ZipVerifier {
             });
         }
 
-        // For AES, build batch or interleave 4-way directly when prefix fits on stack.
+        // For AES, build batch or interleave 8/4-way directly when prefix fits on stack.
         if let Some(params) = &self.aes_check
             && prefix.len() < 128
         {
-            let mut b0 = [0u8; 128];
-            b0[..prefix.len()].copy_from_slice(prefix);
-            let mut b1 = b0;
-            let mut b2 = b0;
-            let mut b3 = b0;
+            let mut bufs = [[0u8; 128]; 8];
+            for buf in &mut bufs {
+                buf[..prefix.len()].copy_from_slice(prefix);
+            }
             let clen = prefix.len() + 1;
             let len = last_bytes.len();
             let mut i = 0usize;
             let mut attempts = 0u64;
 
+            while i + 8 <= len {
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(BatchCheckResult {
+                        matched: None,
+                        attempts,
+                    });
+                }
+                for (lane, buf) in bufs.iter_mut().enumerate() {
+                    buf[prefix.len()] = last_bytes[i + lane];
+                }
+                let slices: [&[u8]; 8] = std::array::from_fn(|lane| &bufs[lane][..clen]);
+                let mask = aes_quick_check_8(slices, params);
+                if mask == 0 {
+                    attempts += 8;
+                    i += 8;
+                    continue;
+                }
+                for (lane, &cand) in slices.iter().enumerate() {
+                    attempts += 1;
+                    if (mask & (1 << lane)) != 0 && self.verify_with_stop(cand, Some(stop))? {
+                        return Ok(BatchCheckResult {
+                            matched: Some(i + lane),
+                            attempts,
+                        });
+                    }
+                }
+                i += 8;
+            }
             while i + 4 <= len {
                 if stop.load(Ordering::Relaxed) {
                     return Ok(BatchCheckResult {
@@ -669,21 +731,26 @@ impl PasswordVerifier for ZipVerifier {
                         attempts,
                     });
                 }
-                b0[prefix.len()] = last_bytes[i];
-                b1[prefix.len()] = last_bytes[i + 1];
-                b2[prefix.len()] = last_bytes[i + 2];
-                b3[prefix.len()] = last_bytes[i + 3];
-                let mask =
-                    aes_quick_check_4(&b0[..clen], &b1[..clen], &b2[..clen], &b3[..clen], params);
+                for (lane, buf) in bufs[..4].iter_mut().enumerate() {
+                    buf[prefix.len()] = last_bytes[i + lane];
+                }
+                let mask = aes_quick_check_4(
+                    &bufs[0][..clen],
+                    &bufs[1][..clen],
+                    &bufs[2][..clen],
+                    &bufs[3][..clen],
+                    params,
+                );
                 if mask == 0 {
                     attempts += 4;
                     i += 4;
                     continue;
                 }
-                let slices = [&b0[..clen], &b1[..clen], &b2[..clen], &b3[..clen]];
-                for (lane, &cand) in slices.iter().enumerate() {
+                for (lane, buf) in bufs[..4].iter().enumerate() {
                     attempts += 1;
-                    if (mask & (1 << lane)) != 0 && self.verify_with_stop(cand, Some(stop))? {
+                    if (mask & (1 << lane)) != 0
+                        && self.verify_with_stop(&buf[..clen], Some(stop))?
+                    {
                         return Ok(BatchCheckResult {
                             matched: Some(i + lane),
                             attempts,
@@ -696,10 +763,10 @@ impl PasswordVerifier for ZipVerifier {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                b0[prefix.len()] = last_bytes[i];
+                bufs[0][prefix.len()] = last_bytes[i];
                 attempts += 1;
-                if aes_quick_check_single(&b0[..clen], params)
-                    && self.verify_with_stop(&b0[..clen], Some(stop))?
+                if aes_quick_check_single(&bufs[0][..clen], params)
+                    && self.verify_with_stop(&bufs[0][..clen], Some(stop))?
                 {
                     return Ok(BatchCheckResult {
                         matched: Some(i),

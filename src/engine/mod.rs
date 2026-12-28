@@ -157,7 +157,9 @@ impl CrackerEngine {
         } else {
             build_progress_bar(remaining)
         };
-        pb.enable_steady_tick(Duration::from_millis(100));
+        if !quiet || checkpoint.is_some() {
+            pb.enable_steady_tick(Duration::from_millis(100));
+        }
         let attempts = Arc::new(CachePadded(AtomicU64::new(0)));
         let password = Arc::new(Mutex::new(None::<Vec<u8>>));
         let adaptive = Arc::new(CachePadded(AtomicUsize::new(32)));
@@ -288,39 +290,41 @@ impl CrackerEngine {
             })?;
             drop(rx);
             drop(recycle_tx);
-            let progress_stop = Arc::clone(&stop);
-            let progress_attempts = Arc::clone(&attempts);
-            let progress_bar = pb.clone();
-            let progress_checkpoint = checkpoint.clone();
-            let progress_tracker = tracker.clone();
-            let wakeup = Arc::clone(&threads.wakeup);
-            let interval = self
-                .checkpoint
-                .as_ref()
-                .map_or(Duration::from_secs(5), |c| c.interval);
-            threads.spawn("progress-checkpoint".into(), false, move || {
-                let mut last_save = Instant::now();
-                while !progress_stop.load(Ordering::Acquire) {
-                    progress_bar.set_position(progress_attempts.0.load(Ordering::Relaxed));
-                    if last_save.elapsed() >= interval {
-                        if let (Some(store), Some(tracker)) =
-                            (&progress_checkpoint, &progress_tracker)
-                        {
-                            store.persist(&tracker.safe_position()?)?;
+            if !quiet || checkpoint.is_some() {
+                let progress_stop = Arc::clone(&stop);
+                let progress_attempts = Arc::clone(&attempts);
+                let progress_bar = pb.clone();
+                let progress_checkpoint = checkpoint.clone();
+                let progress_tracker = tracker.clone();
+                let wakeup = Arc::clone(&threads.wakeup);
+                let interval = self
+                    .checkpoint
+                    .as_ref()
+                    .map_or(Duration::from_secs(5), |c| c.interval);
+                threads.spawn("progress-checkpoint".into(), false, move || {
+                    let mut last_save = Instant::now();
+                    while !progress_stop.load(Ordering::Acquire) {
+                        progress_bar.set_position(progress_attempts.0.load(Ordering::Relaxed));
+                        if last_save.elapsed() >= interval {
+                            if let (Some(store), Some(tracker)) =
+                                (&progress_checkpoint, &progress_tracker)
+                            {
+                                store.persist(&tracker.safe_position()?)?;
+                            }
+                            last_save = Instant::now();
                         }
-                        last_save = Instant::now();
+                        let guard = wakeup
+                            .0
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("Progress lock poisoned"))?;
+                        let _ = wakeup
+                            .1
+                            .wait_timeout(guard, Duration::from_millis(100))
+                            .map_err(|_| anyhow::anyhow!("Progress lock poisoned"))?;
                     }
-                    let guard = wakeup
-                        .0
-                        .lock()
-                        .map_err(|_| anyhow::anyhow!("Progress lock poisoned"))?;
-                    let _ = wakeup
-                        .1
-                        .wait_timeout(guard, Duration::from_millis(100))
-                        .map_err(|_| anyhow::anyhow!("Progress lock poisoned"))?;
-                }
-                Ok(())
-            })?;
+                    Ok(())
+                })?;
+            }
             threads.join_workers()?;
             Ok(stop.load(Ordering::Acquire))
         })();
