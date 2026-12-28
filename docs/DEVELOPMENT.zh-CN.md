@@ -4,7 +4,7 @@
 
 ## 环境
 
-需要 Rust 1.89 或更高版本，以及 `rustfmt` 和 `clippy`：
+需要 Rust 1.100 或更高版本，以及 `rustfmt` 和 `clippy`：
 
 ```bash
 rustup component add rustfmt clippy
@@ -45,7 +45,7 @@ cargo machete
 bash scripts/test-package-manifests.sh
 python3 scripts/test-distribution.py
 actionlint
-cargo +1.89.0 check --locked --all-targets --all-features
+cargo +1.100 check --locked --all-targets --all-features
 cargo publish --dry-run --allow-dirty
 ```
 

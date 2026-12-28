@@ -270,7 +270,7 @@ jobs:
         if: matrix.nfpm_arch
         shell: bash
         run: |
-          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.0
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2
           GOPATH_BIN="$(go env GOPATH)/bin"
           export PATH="$PATH:$GOPATH_BIN"
           # Prefer the tag, but fall back to Cargo.toml for branch builds.
